@@ -27,6 +27,15 @@ import { ScanGamesModal } from '@/components/ScanGamesModal';
 import { DownloadsDrawer } from '@/components/DownloadsDrawer';
 import { FilePickerModal } from '@/components/FilePickerModal';
 
+function cleanErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '未知错误');
+  return raw
+    .replace(/^Error invoking remote method '[^']+':\s*/i, '')
+    .replace(/^Error:\s*/i, '')
+    .replace(/^NEXUS_FREE_USE_NXM:\s*/i, '')
+    .trim();
+}
+
 export const App: React.FC = () => {
   const [appState, setAppState] = useState<AppStatePayload | null>(null);
   const [activeGameId, setActiveGameId] = useState<string>('');
@@ -105,7 +114,14 @@ export const App: React.FC = () => {
           toast.success(`Nexus 一键安装完成：${mod.name} v${mod.version}`);
         })
         .catch((err) => {
-          toast.error(`nxm:// 安装失败：${err instanceof Error ? err.message : String(err)}`);
+          toast.error(`nxm:// 下载安装失败`, {
+            description: cleanErrorMessage(err),
+            action: {
+              label: '查看报错 / 续传',
+              onClick: () => setDownloadsOpen(true),
+            },
+            duration: 10000,
+          });
         });
     });
 
@@ -462,22 +478,30 @@ export const App: React.FC = () => {
           : '已安全入库，绑定游戏目录或创建沙盒后即可一键部署',
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('NEXUS_FREE_USE_NXM') && item.packageUrl) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const cleanMsg = cleanErrorMessage(err);
+      if (rawMsg.includes('NEXUS_FREE_USE_NXM') && item.packageUrl) {
         const filesUrl = options?.fileId
           ? `${item.packageUrl}?tab=files&file_id=${options.fileId}`
           : `${item.packageUrl}?tab=files`;
-        toast.info('已为你准备 Nexus 文件下载页', {
+        toast.warning(`Nexus 免费账号需通过网页触发下载：${item.name}`, {
           description:
-            'Nexus 免费账号 / 免密钥模式请在网页点击 “Mod Manager Download” 自动触发 nxm://，或手动下载 ZIP 后直接拖入窗口！',
+            '请点击右侧按钮打开 Nexus 文件页 → 点 “Mod Manager Download”（已注册 nxm:// 会自动接管多线程下载），或下载 ZIP 后拖入窗口。',
           action: {
             label: '打开 Nexus 文件页',
             onClick: () => starApi.openExternal(filesUrl),
           },
-          duration: 9000,
+          duration: 12000,
         });
       } else {
-        toast.error(msg);
+        toast.error(`下载/安装失败：${item.name}`, {
+          description: cleanMsg,
+          action: {
+            label: '查看报错 / 续传',
+            onClick: () => setDownloadsOpen(true),
+          },
+          duration: 10000,
+        });
       }
     }
   };
@@ -489,7 +513,14 @@ export const App: React.FC = () => {
       await refreshState();
       toast.success(`安装完成：${mod.name} v${mod.version}`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error('直链 / nxm:// 安装失败', {
+        description: cleanErrorMessage(err),
+        action: {
+          label: '查看报错 / 续传',
+          onClick: () => setDownloadsOpen(true),
+        },
+        duration: 10000,
+      });
     }
   };
 
@@ -833,21 +864,25 @@ export const App: React.FC = () => {
         open={downloadsOpen}
         tasks={tasks}
         onClose={() => setDownloadsOpen(false)}
+        onGoSettings={() => {
+          setDownloadsOpen(false);
+          setActiveTab('settings');
+        }}
+        onOpenExternal={(url) => starApi.openExternal(url)}
       />
 
       {/* In-App Local Folder & File Browser Modal (Browser Preview Mode) */}
       <FilePickerModal />
 
-      {/* Crisp Light GPT-Style Toasts */}
+      {/* Crisp Light GPT-Style Toasts with richColors for clear error/warning states */}
       <Toaster
         position="bottom-right"
         theme="light"
+        richColors
+        closeButton
         toastOptions={{
           style: {
-            background: '#FFFFFF',
-            border: '1px solid #EAECEF',
-            color: '#0D0D0D',
-            boxShadow: '0 10px 28px -8px rgba(15,23,42,0.14)',
+            boxShadow: '0 10px 28px -8px rgba(15,23,42,0.16)',
           },
         }}
       />

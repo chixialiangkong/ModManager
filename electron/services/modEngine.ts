@@ -190,6 +190,81 @@ function removeEmptyParentDirs(startDir: string, stopAtDir: string): void {
   }
 }
 
+function buildDownloadErrorInfo(
+  rawMessage: string,
+  fallbackUrl?: string
+): { error: string; errorHint: string; isNexusFreeGate: boolean; fallbackUrl?: string } {
+  const cleaned = rawMessage
+    .replace(/^Error:\s*/i, '')
+    .replace(/^NEXUS_FREE_USE_NXM:\s*/i, '')
+    .trim();
+
+  if (rawMessage.includes('NEXUS_FREE_USE_NXM')) {
+    return {
+      error: cleaned || 'Nexus 免费账号需通过网页触发下载',
+      errorHint:
+        'Nexus 官方限制 Free 免费账号无法直接从 API 拉取文件：请点击「打开 Nexus 文件页」→ 点 “Mod Manager Download”（已注册 nxm:// 将自动接管多线程下载），或手动下载 ZIP 后拖入窗口安装。',
+      isNexusFreeGate: true,
+      fallbackUrl,
+    };
+  }
+  if (/HTTP\s*401|HTTP\s*403|鉴权|API Key/i.test(cleaned)) {
+    return {
+      error: cleaned,
+      errorHint:
+        '下载链接权限校验失败或临时签名已过期：请检查设置中的 Personal API Key 是否有效，或重新从 Nexus 网页触发 nxm:// 下载。',
+      isNexusFreeGate: false,
+      fallbackUrl,
+    };
+  }
+  if (/HTTP\s*404|未找到/i.test(cleaned)) {
+    return {
+      error: cleaned,
+      errorHint: '远端文件链接已失效或被作者移除，请刷新模组列表并尝试安装最新版本。',
+      isNexusFreeGate: false,
+      fallbackUrl,
+    };
+  }
+  if (/HTTP\s*429|rate\s*limit|限流/i.test(cleaned)) {
+    return {
+      error: cleaned,
+      errorHint: '远端接口触发频率限制，已保留已下载分片进度，请稍等 10~30 秒后点击「继续续传」。',
+      isNexusFreeGate: false,
+    };
+  }
+  if (/超时|timeout|ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|socket|断开|停滞|fetch failed/i.test(cleaned)) {
+    return {
+      error: cleaned,
+      errorHint:
+        '网络连接中断或节点响应缓慢：已自动保存磁盘断点进度（.starpart），建议前往「系统与接口」开启 Cloudflare 优选 IP 或 DoH 加密解析后点击「继续续传」。',
+      isNexusFreeGate: false,
+    };
+  }
+  if (/zip|ADM-ZIP|Invalid or unsupported|END header/i.test(cleaned)) {
+    return {
+      error: cleaned,
+      errorHint:
+        '压缩包校验失败（可能是下载不完整，或该 Mod 为 .7z / .rar 格式而非 .zip）：可重试下载，或手动解压后直接将文件夹拖入窗口安装。',
+      isNexusFreeGate: false,
+      fallbackUrl,
+    };
+  }
+  if (/已暂停下载/.test(cleaned)) {
+    return {
+      error: cleaned,
+      errorHint: '已保存当前所有分片进度，随时点击「继续续传」即可从断点恢复下载。',
+      isNexusFreeGate: false,
+    };
+  }
+  return {
+    error: cleaned || '下载或安装过程中发生未知错误',
+    errorHint:
+      '点击「继续续传」可从已保存的分片位置重试；若反复失败，建议前往「网络加速设置」测速优选节点或检查代理。',
+    isNexusFreeGate: false,
+    fallbackUrl,
+  };
+}
+
 export class ModEngine {
   private userDataDir: string;
   private stateFile: string;
@@ -1727,25 +1802,40 @@ export class ModEngine {
       task.status = 'completed';
       task.progress = 100;
       task.canRetry = false;
+      task.error = undefined;
+      task.errorHint = undefined;
       task.message = `一键安装完成 · ${dlResult.threadsUsed} 线程 (${avgMBps} MB/s)`;
       this.emitTask(task);
       return installed;
     } catch (err) {
+      const rawErr = err instanceof Error ? err.message : String(err);
+      const nexusFilesUrl =
+        item.source === 'nexus' && item.packageUrl
+          ? options.fileId
+            ? `${item.packageUrl}?tab=files&file_id=${options.fileId}`
+            : `${item.packageUrl}?tab=files`
+          : item.packageUrl;
+      const errInfo = buildDownloadErrorInfo(rawErr, nexusFilesUrl);
+
       task.status = 'error';
       task.speedBytesPerSec = 0;
-      task.error = err instanceof Error ? err.message : String(err);
-      task.message = '安装未完成（可断点续传）';
-      task.canRetry = true;
-      // Preserve retry job referencing the SAME taskId & destination path so .starpart + .starmeta.json resume seamlessly!
-      this.retryJobs.set(taskId, () =>
-        this.installOnlineMod(gameId, item, {
-          ...options,
-          mirrors: mirrors.length > 0 ? mirrors : options.mirrors,
-          reuseTaskId: taskId,
-        })
-      );
+      task.error = errInfo.error;
+      task.errorHint = errInfo.errorHint;
+      task.fallbackUrl = errInfo.fallbackUrl;
+      task.message = errInfo.isNexusFreeGate ? '需前往 Nexus 网页触发下载' : '下载/安装出错（可断点续传）';
+      task.canRetry = !errInfo.isNexusFreeGate;
+      if (task.canRetry) {
+        // Preserve retry job referencing the SAME taskId & destination path so .starpart + .starmeta.json resume seamlessly!
+        this.retryJobs.set(taskId, () =>
+          this.installOnlineMod(gameId, item, {
+            ...options,
+            mirrors: mirrors.length > 0 ? mirrors : options.mirrors,
+            reuseTaskId: taskId,
+          })
+        );
+      }
       this.emitTask(task);
-      this.addLog('error', `在线安装未完成：${modName}`, task.error);
+      this.addLog('error', `在线安装未完成：${modName}`, errInfo.error);
       this.emitState();
       throw err;
     } finally {

@@ -274,6 +274,8 @@ export interface DownloadTask {
   canRetry?: boolean;
   message?: string;
   error?: string;
+  errorHint?: string;
+  fallbackUrl?: string;
   createdAt: string;
 }
 

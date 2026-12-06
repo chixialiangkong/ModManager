@@ -1,7 +1,11 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   Download,
+  ExternalLink,
   Loader2,
   Pause,
   RotateCcw,
@@ -9,6 +13,7 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
+import { toast } from 'sonner';
 import type { DownloadTask } from '@shared/types';
 import { formatBytes } from '@shared/conflicts';
 import { starApi } from '@/lib/api';
@@ -17,6 +22,8 @@ interface DownloadsDrawerProps {
   open: boolean;
   tasks: DownloadTask[];
   onClose: () => void;
+  onGoSettings?: () => void;
+  onOpenExternal?: (url: string) => void;
 }
 
 function formatSpeed(bps?: number): string {
@@ -27,8 +34,15 @@ function formatSpeed(bps?: number): string {
   return `${Math.round(bps / 1024)} KB/s`;
 }
 
-export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({ open, tasks, onClose }) => {
+export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({
+  open,
+  tasks,
+  onClose,
+  onGoSettings,
+  onOpenExternal,
+}) => {
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   if (!open) return null;
 
@@ -41,14 +55,34 @@ export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({ open, tasks, o
     }
   };
 
-  const handleResumeRetry = async (taskId: string) => {
-    setBusyIds((prev) => ({ ...prev, [taskId]: true }));
+  const handleResumeRetry = async (task: DownloadTask) => {
+    setBusyIds((prev) => ({ ...prev, [task.id]: true }));
     try {
-      await starApi.retryDownloadTask(taskId);
-    } catch {
-      // Task status event already updates drawer error message
+      await starApi.retryDownloadTask(task.id);
+      toast.success(`已重新完成安装：${task.modName}`);
+    } catch (err) {
+      const msg = (err instanceof Error ? err.message : String(err))
+        .replace(/^Error invoking remote method '[^']+':\s*/i, '')
+        .replace(/^Error:\s*/i, '')
+        .replace(/^NEXUS_FREE_USE_NXM:\s*/i, '')
+        .trim();
+      toast.error(`续传重试失败：${task.modName}`, {
+        description: msg,
+        duration: 9000,
+      });
     } finally {
-      setBusyIds((prev) => ({ ...prev, [taskId]: false }));
+      setBusyIds((prev) => ({ ...prev, [task.id]: false }));
+    }
+  };
+
+  const handleCopyError = async (task: DownloadTask) => {
+    const text = `[Star_Modmanager 下载报错]\nMod: ${task.modName} v${task.version} (${task.source})\n错误: ${task.error || task.message || '未知错误'}${task.errorHint ? `\n建议: ${task.errorHint}` : ''}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(task.id);
+      setTimeout(() => setCopiedId((cur) => (cur === task.id ? null : cur)), 2000);
+    } catch {
+      // ignore clipboard errors
     }
   };
 
@@ -58,7 +92,7 @@ export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({ open, tasks, o
       onClick={onClose}
     >
       <aside
-        className="animate-drawer-in w-[420px] max-w-full h-full bg-white border-l border-[#EAECEF] shadow-[-12px_0_40px_-16px_rgba(15,23,42,0.16)] flex flex-col"
+        className="animate-drawer-in w-[440px] max-w-full h-full bg-white border-l border-[#EAECEF] shadow-[-12px_0_40px_-16px_rgba(15,23,42,0.16)] flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-5 py-4 border-b border-[#EAECEF] flex items-center justify-between">
@@ -95,7 +129,9 @@ export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({ open, tasks, o
               return (
                 <div
                   key={task.id}
-                  className="rounded-2xl bg-white border border-[#EAECEF] p-3.5 space-y-2.5"
+                  className={`rounded-2xl bg-white border p-3.5 space-y-2.5 ${
+                    task.status === 'error' ? 'border-[#FECDD3]' : 'border-[#EAECEF]'
+                  }`}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
@@ -132,18 +168,6 @@ export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({ open, tasks, o
                           <span>暂停</span>
                         </button>
                       )}
-                      {task.status === 'error' && task.canRetry && (
-                        <button
-                          type="button"
-                          onClick={() => handleResumeRetry(task.id)}
-                          disabled={isBusy}
-                          title="从上次断开的字节位置继续断点续传"
-                          className="btn-tactile h-7 px-2.5 rounded-full bg-[#0D0D0D] hover:bg-[#27272A] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                        >
-                          <RotateCcw className="w-3 h-3" />
-                          <span>继续续传</span>
-                        </button>
-                      )}
                       {active && <Loader2 className="w-4 h-4 text-[#2563EB] animate-spin shrink-0" />}
                       {task.status === 'completed' && (
                         <CheckCircle2 className="w-4 h-4 text-[#059669] shrink-0" />
@@ -169,8 +193,8 @@ export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({ open, tasks, o
                   )}
 
                   {/* aria2-style segmented chunk bar when multi-threaded, or clean single progress bar */}
-                  {active && (
-                    hasChunks && task.chunkBitmap ? (
+                  {active &&
+                    (hasChunks && task.chunkBitmap ? (
                       <div className="flex items-center gap-0.5 h-1.5 w-full">
                         {task.chunkBitmap.map((pct, i) => (
                           <div
@@ -181,7 +205,9 @@ export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({ open, tasks, o
                               className={`h-full rounded-full origin-left transition-transform duration-150 ${
                                 pct >= 100 ? 'bg-[#059669]' : 'bg-[#0D0D0D]'
                               }`}
-                              style={{ transform: `scaleX(${Math.max(0.02, Math.min(1, pct / 100))})` }}
+                              style={{
+                                transform: `scaleX(${Math.max(0.02, Math.min(1, pct / 100))})`,
+                              }}
                             />
                           </div>
                         ))}
@@ -190,31 +216,88 @@ export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({ open, tasks, o
                       <div className="h-1.5 w-full rounded-full bg-[#F4F4F5] overflow-hidden">
                         <div
                           className="h-full rounded-full bg-[#0D0D0D] origin-left transition-transform duration-150"
-                          style={{ transform: `scaleX(${Math.max(0.06, Math.min(1, task.progress / 100))})` }}
+                          style={{
+                            transform: `scaleX(${Math.max(0.06, Math.min(1, task.progress / 100))})`,
+                          }}
                         />
                       </div>
-                    )
-                  )}
+                    ))}
 
-                  <div className="flex items-center justify-between gap-2 text-[11.5px]">
-                    <span
-                      className={`truncate ${
-                        task.status === 'error'
-                          ? 'text-[#E11D48]'
-                          : task.status === 'completed'
-                            ? 'text-[#059669]'
-                            : 'text-[#52525B]'
-                      }`}
-                      title={task.error || task.message}
-                    >
-                      {task.error || task.message}
-                    </span>
-                    {task.totalBytes > 0 && (
-                      <span className="font-mono-data text-[#9CA3AF] shrink-0">
-                        {formatBytes(task.downloadedBytes)} / {formatBytes(task.totalBytes)}
+                  {/* Full multi-line error detail card when a download/install fails */}
+                  {task.status === 'error' ? (
+                    <div className="rounded-xl bg-[#FFF1F2] border border-[#FECDD3] p-3 space-y-2">
+                      <div className="flex items-start gap-2 text-[12px] text-[#9F1239] font-semibold leading-snug break-words">
+                        <AlertTriangle className="w-3.5 h-3.5 text-[#E11D48] shrink-0 mt-0.5" />
+                        <span className="break-words">{task.error || task.message}</span>
+                      </div>
+                      {task.errorHint && (
+                        <p className="text-[11.5px] text-[#881337]/90 leading-relaxed break-words">
+                          {task.errorHint}
+                        </p>
+                      )}
+                      <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+                        {task.fallbackUrl && onOpenExternal && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenExternal(task.fallbackUrl!)}
+                            className="btn-tactile h-7 px-3 rounded-full bg-[#0D0D0D] hover:bg-[#27272A] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>打开 Nexus 文件页</span>
+                          </button>
+                        )}
+                        {task.canRetry && (
+                          <button
+                            type="button"
+                            onClick={() => handleResumeRetry(task)}
+                            disabled={isBusy}
+                            className="btn-tactile h-7 px-3 rounded-full bg-[#0D0D0D] hover:bg-[#27272A] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>继续续传</span>
+                          </button>
+                        )}
+                        {onGoSettings && (
+                          <button
+                            type="button"
+                            onClick={onGoSettings}
+                            className="btn-tactile h-7 px-2.5 rounded-full bg-white hover:bg-[#FFE4E6] border border-[#FECDD3] text-[#9F1239] text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                          >
+                            <Zap className="w-3 h-3" />
+                            <span>网络加速设置</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleCopyError(task)}
+                          className="btn-tactile h-7 px-2.5 rounded-full bg-white hover:bg-[#FFE4E6] border border-[#FECDD3] text-[#9F1239] text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                        >
+                          {copiedId === task.id ? (
+                            <Check className="w-3 h-3 text-[#059669]" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                          <span>{copiedId === task.id ? '已复制' : '复制报错'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                      <span
+                        className={`truncate ${
+                          task.status === 'completed' ? 'text-[#059669]' : 'text-[#52525B]'
+                        }`}
+                        title={task.message}
+                      >
+                        {task.message}
                       </span>
-                    )}
-                  </div>
+                      {task.totalBytes > 0 && (
+                        <span className="font-mono-data text-[#9CA3AF] shrink-0">
+                          {formatBytes(task.downloadedBytes)} / {formatBytes(task.totalBytes)}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })
