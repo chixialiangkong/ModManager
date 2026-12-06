@@ -346,6 +346,429 @@ export function decodeProcessExitCode(
   };
 }
 
+// ==================== 1b. Universal Unreal Engine 4/5 Pak & IoStore (.utoc) Auditor ====================
+
+const UTOC_MAGIC = Buffer.from('-==--==--==--==-');
+
+interface UtocHeaderSummary {
+  version: number;
+  headerSize: number;
+  entryCount: number;
+  chunkIds: Set<string>;
+}
+
+interface UtocFileEntry {
+  fullPath: string;
+  dirPath: string;
+  fileName: string;
+  chunkId: string;
+}
+
+function readUtocChunkIdsFast(filePath: string, maxEntries = 1_500_000): UtocHeaderSummary | null {
+  let fd: number | null = null;
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size < 64) return null;
+    fd = fs.openSync(filePath, 'r');
+    const head = Buffer.alloc(64);
+    if (fs.readSync(fd, head, 0, 64, 0) < 64) return null;
+    if (!head.subarray(0, 16).equals(UTOC_MAGIC)) return null;
+    const version = head.readUInt8(16);
+    const headerSize = head.readUInt32LE(20);
+    const entryCount = head.readUInt32LE(24);
+    if (headerSize < 64 || headerSize > 1024 || entryCount > maxEntries) return null;
+    const chunkBytes = entryCount * 12;
+    if (headerSize + chunkBytes > stat.size) return null;
+    const chunkBuf = Buffer.alloc(chunkBytes);
+    if (chunkBytes > 0 && fs.readSync(fd, chunkBuf, 0, chunkBytes, headerSize) < chunkBytes) {
+      return null;
+    }
+    const chunkIds = new Set<string>();
+    for (let i = 0; i < entryCount; i++) {
+      chunkIds.add(chunkBuf.subarray(i * 12, i * 12 + 12).toString('hex'));
+    }
+    return { version, headerSize, entryCount, chunkIds };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function parseModUtocEntries(filePath: string): { version: number; files: UtocFileEntry[] } | null {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size < 64 || stat.size > 8 * 1024 * 1024) return null;
+    const buf = fs.readFileSync(filePath);
+    if (!buf.subarray(0, 16).equals(UTOC_MAGIC)) return null;
+    const version = buf.readUInt8(16);
+    const headerSize = buf.readUInt32LE(20);
+    const entryCount = buf.readUInt32LE(24);
+    if (headerSize < 64 || headerSize > 1024 || entryCount > 200_000) return null;
+    const chunksEnd = headerSize + entryCount * 12;
+    if (chunksEnd > buf.length) return null;
+
+    const chunkIds: string[] = [];
+    for (let i = 0; i < entryCount; i++) {
+      const off = headerSize + i * 12;
+      chunkIds.push(buf.subarray(off, off + 12).toString('hex'));
+    }
+
+    // Locate DirectoryIndex by finding its FString mount point ("../../../" or "/") after OffsetAndLengths
+    const searchStart = Math.min(buf.length, chunksEnd + entryCount * 10);
+    const mpIdx = buf.indexOf(Buffer.from('../../../'), searchStart);
+    if (mpIdx < 4) return { version, files: [] };
+
+    let pos = mpIdx - 4;
+    const readInt32 = (): number | null => {
+      if (pos + 4 > buf.length) return null;
+      const v = buf.readInt32LE(pos);
+      pos += 4;
+      return v;
+    };
+    const readUInt32 = (): number | null => {
+      if (pos + 4 > buf.length) return null;
+      const v = buf.readUInt32LE(pos);
+      pos += 4;
+      return v;
+    };
+    const readFString = (): string | null => {
+      const len = readInt32();
+      if (len === null) return null;
+      if (len === 0) return '';
+      if (len > 0) {
+        if (len > 4096 || pos + len > buf.length) return null;
+        const s = buf.subarray(pos, pos + len - 1).toString('utf8');
+        pos += len;
+        return s;
+      }
+      const chars = -len;
+      if (chars > 4096 || pos + chars * 2 > buf.length) return null;
+      const s = buf.subarray(pos, pos + (chars - 1) * 2).toString('utf16le');
+      pos += chars * 2;
+      return s;
+    };
+
+    const mountPoint = readFString();
+    const dirCount = readInt32();
+    if (mountPoint === null || dirCount === null || dirCount < 0 || dirCount > 100_000) {
+      return { version, files: [] };
+    }
+    const dirs: Array<{ nameIdx: number; firstChild: number; nextSibling: number; firstFile: number }> = [];
+    for (let i = 0; i < dirCount; i++) {
+      const nameIdx = readUInt32();
+      const firstChild = readUInt32();
+      const nextSibling = readUInt32();
+      const firstFile = readUInt32();
+      if (nameIdx === null || firstChild === null || nextSibling === null || firstFile === null) {
+        return { version, files: [] };
+      }
+      dirs.push({ nameIdx, firstChild, nextSibling, firstFile });
+    }
+    const fileCount = readInt32();
+    if (fileCount === null || fileCount < 0 || fileCount > 200_000) {
+      return { version, files: [] };
+    }
+    const fileNodes: Array<{ nameIdx: number; nextFile: number; userData: number }> = [];
+    for (let i = 0; i < fileCount; i++) {
+      const nameIdx = readUInt32();
+      const nextFile = readUInt32();
+      const userData = readUInt32();
+      if (nameIdx === null || nextFile === null || userData === null) {
+        return { version, files: [] };
+      }
+      fileNodes.push({ nameIdx, nextFile, userData });
+    }
+    const strCount = readInt32();
+    if (strCount === null || strCount < 0 || strCount > 300_000) {
+      return { version, files: [] };
+    }
+    const strings: string[] = [];
+    for (let i = 0; i < strCount; i++) {
+      const s = readFString();
+      if (s === null) return { version, files: [] };
+      strings.push(s);
+    }
+
+    const NONE = 0xffffffff;
+    const files: UtocFileEntry[] = [];
+    const visitedDirs = new Set<number>();
+    const walk = (dirIdx: number, prefix: string, depth: number) => {
+      if (dirIdx === NONE || dirIdx >= dirs.length || depth > 64 || visitedDirs.has(dirIdx)) return;
+      visitedDirs.add(dirIdx);
+      const d = dirs[dirIdx];
+      const seg = d.nameIdx === NONE ? '' : (strings[d.nameIdx] ?? '');
+      const cur = seg ? (prefix ? `${prefix}/${seg}` : seg) : prefix;
+      let fIdx = d.firstFile;
+      let guard = 0;
+      while (fIdx !== NONE && fIdx < fileNodes.length && guard++ < 50_000) {
+        const fn = fileNodes[fIdx];
+        const fileName = strings[fn.nameIdx] ?? '';
+        const dirPath = cur ? `${mountPoint}${cur}` : mountPoint.replace(/\/$/, '');
+        const fullPath = cur ? `${mountPoint}${cur}/${fileName}` : `${mountPoint}${fileName}`;
+        files.push({
+          fullPath,
+          dirPath,
+          fileName,
+          chunkId: chunkIds[fn.userData] ?? '',
+        });
+        fIdx = fn.nextFile;
+      }
+      if (d.firstChild !== NONE) walk(d.firstChild, cur, depth + 1);
+      if (d.nextSibling !== NONE) walk(d.nextSibling, prefix, depth + 1);
+    };
+    walk(0, '', 0);
+    return { version, files };
+  } catch {
+    return null;
+  }
+}
+
+function findUnrealPaksDir(game: GameConfig): string | null {
+  if (!game.installPath || !fs.existsSync(game.installPath)) return null;
+  if (game.modSubdir) {
+    const norm = game.modSubdir.replace(/\\/g, '/').replace(/\/+$/, '');
+    const paksRel = norm.replace(/\/(~mods?|logicmods|mods)$/i, '');
+    const candidate = path.join(game.installPath, paksRel);
+    if (/paks$/i.test(paksRel) && fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: game.installPath, depth: 0 }];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    if (cur.depth > 3) continue;
+    try {
+      for (const entry of fs.readdirSync(cur.dir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const full = path.join(cur.dir, entry.name);
+        if (entry.name.toLowerCase() === 'paks' && path.basename(cur.dir).toLowerCase() === 'content') {
+          return full;
+        }
+        queue.push({ dir: full, depth: cur.depth + 1 });
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+function formatIsoDateShort(ms: number): string {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export function inspectUnrealPakCompatibility(
+  game: GameConfig,
+  mods: InstalledMod[],
+  deployed: DeployedFileRecord[],
+  frameworks: FrameworkStatusItem[]
+): PreflightCheckItem[] {
+  if (game.engine !== 'unreal' || !game.installPath || !fs.existsSync(game.installPath)) {
+    return [];
+  }
+  const paksDir = findUnrealPaksDir(game);
+  if (!paksDir || !fs.existsSync(paksDir)) return [];
+
+  const items: PreflightCheckItem[] = [];
+  const modById = new Map(mods.map((m) => [m.id, m]));
+
+  // Inspect base game Paks folder (top-level only: *-Windows.utoc, global.utoc, *.sig)
+  let baseUtocVersion: number | null = null;
+  let baseLatestMtimeMs = 0;
+  let primaryBaseUtocName = '';
+  let hasBaseSig = false;
+  let usesIoStore = false;
+  const baseChunkIds = new Set<string>();
+
+  try {
+    const baseFiles = fs
+      .readdirSync(paksDir, { withFileTypes: true })
+      .filter((e) => e.isFile())
+      .map((e) => ({ name: e.name, full: path.join(paksDir, e.name) }));
+
+    for (const bf of baseFiles) {
+      if (bf.name.toLowerCase().endsWith('.sig')) hasBaseSig = true;
+      if (bf.name.toLowerCase().endsWith('.utoc')) usesIoStore = true;
+    }
+
+    const baseUtocs = baseFiles
+      .filter((bf) => bf.name.toLowerCase().endsWith('.utoc') && bf.name.toLowerCase() !== 'global.utoc')
+      .map((bf) => ({ ...bf, stat: fs.statSync(bf.full) }))
+      .sort((a, b) => b.stat.size - a.stat.size)
+      .slice(0, 20);
+
+    for (const bu of baseUtocs) {
+      const parsed = readUtocChunkIdsFast(bu.full);
+      if (!parsed) continue;
+      if (baseUtocVersion === null) {
+        baseUtocVersion = parsed.version;
+        primaryBaseUtocName = bu.name;
+      }
+      if (bu.stat.mtimeMs > baseLatestMtimeMs) {
+        baseLatestMtimeMs = bu.stat.mtimeMs;
+      }
+      for (const cid of parsed.chunkIds) {
+        baseChunkIds.add(cid);
+      }
+    }
+  } catch {
+    return [];
+  }
+
+  // Filter deployed mod pak/utoc files (skip LogicMods which are additive UE4SS blueprint actors)
+  const deployedPaks = deployed.filter(
+    (d) =>
+      /\.(pak|utoc)$/i.test(d.relativePath) &&
+      !/\/logicmods\//i.test(d.relativePath.replace(/\\/g, '/'))
+  );
+  if (deployedPaks.length === 0) return [];
+
+  const isFullGameNotDemo =
+    !/\b(demo|playtest|beta)\b/i.test(game.name) && !/\b(demo|playtest)\b/i.test(game.installPath);
+  const hasSigBypass = frameworks.some((fw) => fw.installed && /sig|bypass|ue4ss/i.test(fw.id + ' ' + fw.name));
+  const missingTrioPaks: string[] = [];
+  const missingSigPaks: string[] = [];
+  const inspectedUtocs = new Set<string>();
+
+  for (const rec of deployedPaks) {
+    const abs = path.join(game.installPath, rec.relativePath);
+    if (!fs.existsSync(abs)) continue;
+    const mod = modById.get(rec.modId);
+    const modLabel = mod?.name || path.basename(rec.relativePath);
+    const lower = abs.toLowerCase();
+
+    if (lower.endsWith('.pak')) {
+      const st = fs.statSync(abs);
+      const stem = abs.slice(0, -4);
+      if (usesIoStore && st.size < 4096) {
+        if (!fs.existsSync(`${stem}.utoc`) || !fs.existsSync(`${stem}.ucas`)) {
+          missingTrioPaks.push(`${path.basename(abs)} (${modLabel})`);
+        }
+      }
+      if (hasBaseSig && !hasSigBypass && !fs.existsSync(`${stem}.sig`)) {
+        missingSigPaks.push(`${path.basename(abs)} (${modLabel})`);
+      }
+      continue;
+    }
+
+    if (lower.endsWith('.utoc') && !inspectedUtocs.has(lower)) {
+      inspectedUtocs.add(lower);
+      const stem = abs.slice(0, -5);
+      if (!fs.existsSync(`${stem}.ucas`)) {
+        missingTrioPaks.push(`${path.basename(abs)} 缺少 .ucas (${modLabel})`);
+        continue;
+      }
+      const modToc = parseModUtocEntries(abs);
+      if (!modToc) continue;
+
+      if (baseUtocVersion !== null && modToc.version !== baseUtocVersion) {
+        items.push({
+          id: `ue-utoc-ver-${rec.modId}`,
+          category: 'mods',
+          title: `虚幻引擎 IoStore 容器版本不匹配：${modLabel}`,
+          status: 'fail',
+          detail: `${path.basename(abs)} 为 IoStore v${modToc.version}，而当前游戏主包 ${primaryBaseUtocName} 为 v${baseUtocVersion}。`,
+          recommendation: '该模组编译所用的虚幻引擎大版本与当前游戏不兼容，进游戏后会被忽略或直接闪退，请更换匹配当前游戏版本的模组。',
+        });
+        continue;
+      }
+
+      if (baseChunkIds.size === 0 || modToc.files.length === 0) continue;
+
+      const uassets = modToc.files.filter((f) => /\.(uasset|umap)$/i.test(f.fileName));
+      if (uassets.length === 0) continue;
+
+      const matched = uassets.filter((f) => f.chunkId && baseChunkIds.has(f.chunkId));
+      const matchedDirs = new Set(matched.map((f) => f.dirPath.toLowerCase()));
+      const modHasAdditiveMeta = Boolean(
+        mod?.files.some((f) => /(^|\/)(info\.json|scripts\/main\.lua)$/i.test(f.replace(/\\/g, '/')))
+      );
+
+      const vanillaCoreRe =
+        /^(sk_|skm_|pbap_|pabp_|abp_|bp_|da_|dt_|mi_|sm_|wbp_|ga_|ge_|pc_|gm_)|_(skeleton|physicsasset|animbp)\.uasset$/i;
+      const customNamespaceRe = /\/(mods|logicmods|custom|csm|plugins|user|addon)\b/i;
+
+      const missingVanillaCore = uassets.filter((f) => {
+        if (f.chunkId && baseChunkIds.has(f.chunkId)) return false;
+        if (customNamespaceRe.test(f.fullPath)) return false;
+        const inMatchedDir = matchedDirs.has(f.dirPath.toLowerCase());
+        const inVanillaDir = /\/(characters|player|meshes|blueprints|cosmetics|hero|weapons|animations)\b/i.test(
+          f.dirPath
+        );
+        return vanillaCoreRe.test(f.fileName) && (inMatchedDir || inVanillaDir);
+      });
+
+      const modMtimeMs = fs.statSync(abs).mtimeMs;
+      const ageGapDays = baseLatestMtimeMs > 0 ? Math.floor((baseLatestMtimeMs - modMtimeMs) / 86_400_000) : 0;
+      const isDemoModOnFullGame = isFullGameNotDemo && /\b(demo|playtest|beta)\b/i.test(modLabel);
+
+      const isBrokenPartialReplacer = matched.length > 0 && missingVanillaCore.length >= 2;
+      const isStaleFullReplacer =
+        !modHasAdditiveMeta &&
+        matched.length === 0 &&
+        missingVanillaCore.length >= 2 &&
+        (isDemoModOnFullGame || ageGapDays >= 30);
+      const isStaleDemoReplacer =
+        isDemoModOnFullGame && ageGapDays >= 14 && matched.length <= 1 && missingVanillaCore.length >= 1;
+
+      if (isBrokenPartialReplacer || isStaleFullReplacer || isStaleDemoReplacer) {
+        const sampleMissing = missingVanillaCore
+          .slice(0, 3)
+          .map((f) => f.fileName)
+          .join('、');
+        const dateNote =
+          baseLatestMtimeMs > 0
+            ? `（模组打包于 ${formatIsoDateShort(modMtimeMs)}，游戏主包更新于 ${formatIsoDateShort(baseLatestMtimeMs)}）`
+            : '';
+        items.push({
+          id: `ue-utoc-stale-${rec.modId}`,
+          category: 'mods',
+          title: `虚幻模组可能已过时（资产与当前游戏版本不匹配）：${modLabel}`,
+          status: 'warn',
+          detail: `${path.basename(abs)} ${dateNote} 仅命中 ${matched.length}/${uassets.length} 个游戏本体资产，其尝试替换的 ${missingVanillaCore.length} 个核心资产（${sampleMissing}）在当前游戏主包 ${primaryBaseUtocName} 中已不存在或已重构。`,
+          recommendation:
+            '该模组大概率面向旧版或 Demo 构建，进游戏后可能完全不生效、穿模或闪退。请前往模组发布页下载适配当前游戏版本的新版（或角色槽位 CSM 版）。',
+        });
+      }
+    }
+  }
+
+  if (missingTrioPaks.length > 0) {
+    items.push({
+      id: 'ue-iostore-incomplete',
+      category: 'mods',
+      title: `检测到 ${missingTrioPaks.length} 个虚幻 IoStore 模组缺少配套 .utoc / .ucas 文件`,
+      status: 'fail',
+      detail: `残缺模组：${missingTrioPaks.slice(0, 3).join('、')}`,
+      recommendation: 'UE5 IoStore 模组必须同时包含同名的 .pak、.utoc、.ucas 三个文件才会生效，请重新下载完整压缩包安装。',
+    });
+  }
+
+  if (missingSigPaks.length > 0) {
+    items.push({
+      id: 'ue-pak-missing-sig',
+      category: 'mods',
+      title: `游戏启用了 .pak 签名校验，${missingSigPaks.length} 个模组缺少 .sig 文件`,
+      status: 'warn',
+      detail: `缺少签名文件：${missingSigPaks.slice(0, 3).join('、')}`,
+      recommendation: '部分虚幻游戏会忽略无 .sig 的模组，请安装签名绕过补丁（如 UE4SS / Sig Bypass）或复制游戏本体的 .sig 并改名为与模组 .pak 同名。',
+    });
+  }
+
+  return items;
+}
+
 // ==================== 1. Setup Integrity & Pre-Launch Checker ====================
 
 export function runLaunchPreflight(
@@ -626,6 +1049,10 @@ export function runLaunchPreflight(
       fixAction: 'open-conflicts',
     });
   }
+
+  // 6. Universal Unreal Engine 4/5 Pak & IoStore (.utoc) compatibility / staleness audit
+  const ueChecks = inspectUnrealPakCompatibility(game, mods, deployed, frameworks);
+  items.push(...ueChecks);
 
   const passCount = items.filter((i) => i.status === 'pass').length;
   const warnCount = items.filter((i) => i.status === 'warn').length;

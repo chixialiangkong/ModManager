@@ -19,6 +19,7 @@ function bundle(name) {
 const { ModEngine } = bundle('electron/services/modEngine.ts');
 const { downloadFileAccelerated } = bundle('electron/services/chunkedDownloader.ts');
 const { computeDependencyIssues } = bundle('shared/conflicts.ts');
+const { inspectUnrealPakCompatibility } = bundle('electron/services/crashDiagnostics.ts');
 after(() => {
   assert.equal(path.dirname(root), os.tmpdir());
   fs.rmSync(root, { recursive: true, force: true });
@@ -484,4 +485,204 @@ test('universal non-Workshop nxm:// matching handles Roman numerals, editions, S
     eng.installFromNxmUrl('nxm://completelyunknowngame999/mods/14/files/1', stardew.id),
     /未找到对应 Nexus 域名/
   );
+});
+
+function buildSyntheticUtoc(version, mountPoint, fileEntries) {
+  // fileEntries: Array<{ subDir: string, fileName: string, chunkIdHex: string (24 hex chars = 12 bytes) }>
+  const headerSize = 144;
+  const header = Buffer.alloc(headerSize);
+  Buffer.from('-==--==--==--==-').copy(header, 0);
+  header.writeUInt8(version, 16);
+  header.writeUInt32LE(headerSize, 20);
+  header.writeUInt32LE(fileEntries.length, 24);
+
+  const chunkBuf = Buffer.concat(fileEntries.map((e) => Buffer.from(e.chunkIdHex, 'hex')));
+  const offLenBuf = Buffer.alloc(fileEntries.length * 10);
+
+  // Build minimal DirectoryIndex: root dir (idx 0) -> single child dir (idx 1) or files directly
+  const fstr = (s) => {
+    const b = Buffer.from(s + '\0', 'utf8');
+    const len = Buffer.alloc(4);
+    len.writeInt32LE(b.length, 0);
+    return Buffer.concat([len, b]);
+  };
+  const strings = [];
+  const addStr = (s) => {
+    const idx = strings.indexOf(s);
+    if (idx >= 0) return idx;
+    strings.push(s);
+    return strings.length - 1;
+  };
+  const NONE = 0xffffffff;
+  // Group files by subDir (single segment for simplicity)
+  const dirNames = [...new Set(fileEntries.map((e) => e.subDir))];
+  const dirs = [{ nameIdx: NONE, firstChild: dirNames.length > 0 ? 1 : NONE, nextSibling: NONE, firstFile: NONE }];
+  const fileNodes = [];
+  dirNames.forEach((dn, i) => {
+    const matching = fileEntries.map((e, idx) => ({ e, idx })).filter((x) => x.e.subDir === dn);
+    const firstFile = matching.length > 0 ? fileNodes.length : NONE;
+    matching.forEach((m, mi) => {
+      fileNodes.push({
+        nameIdx: addStr(m.e.fileName),
+        nextFile: mi + 1 < matching.length ? fileNodes.length + 1 : NONE,
+        userData: m.idx,
+      });
+    });
+    dirs.push({
+      nameIdx: addStr(dn),
+      firstChild: NONE,
+      nextSibling: i + 1 < dirNames.length ? i + 2 : NONE,
+      firstFile,
+    });
+  });
+
+  const parts = [fstr(mountPoint)];
+  const pushU32 = (n) => {
+    const b = Buffer.alloc(4);
+    b.writeUInt32LE(n >>> 0, 0);
+    parts.push(b);
+  };
+  pushU32(dirs.length);
+  for (const d of dirs) {
+    pushU32(d.nameIdx);
+    pushU32(d.firstChild);
+    pushU32(d.nextSibling);
+    pushU32(d.firstFile);
+  }
+  pushU32(fileNodes.length);
+  for (const fn of fileNodes) {
+    pushU32(fn.nameIdx);
+    pushU32(fn.nextFile);
+    pushU32(fn.userData);
+  }
+  pushU32(strings.length);
+  for (const s of strings) parts.push(fstr(s));
+
+  return Buffer.concat([header, chunkBuf, offLenBuf, ...parts]);
+}
+
+test('Unreal routing handles hybrid UE4SS Lua + LogicMods, auto-creates enabled.txt, and preserves CSM info.json & .sig files', async () => {
+  const f = fixture('unreal', 'Pagoda/Content/Paks/~mods');
+  fs.mkdirSync(path.join(f.gamePath, 'Pagoda/Binaries/Win64/ue4ss/Mods'), { recursive: true });
+  fs.mkdirSync(path.join(f.gamePath, 'Pagoda/Content/Paks/~mods'), { recursive: true });
+
+  // 1. Hybrid archive: UE4SS Lua Mods/ + Blueprint LogicMods/ (like Character Slots Loader)
+  await f.install('CharacterSlotsLoader', {
+    'Mods/CharacterSlotsLoader/Scripts/main.lua': 'print("CSL loaded")',
+    'LogicMods/CharacterSlotsLoader.pak': 'BP_PAK',
+  });
+  assert.ok(fs.existsSync(path.join(f.gamePath, 'Pagoda/Binaries/Win64/ue4ss/Mods/CharacterSlotsLoader/Scripts/main.lua')));
+  assert.ok(fs.existsSync(path.join(f.gamePath, 'Pagoda/Binaries/Win64/ue4ss/Mods/CharacterSlotsLoader/enabled.txt')));
+  assert.equal(
+    fs.readFileSync(path.join(f.gamePath, 'Pagoda/Content/Paks/LogicMods/CharacterSlotsLoader.pak'), 'utf8'),
+    'BP_PAK'
+  );
+
+  // 2. Two CSM mods that BOTH contain info.json must stay isolated in separate subfolders under ~mods/
+  await f.install('MinaCSM', {
+    'Mina_P.pak': 'MINA_PAK',
+    'Mina_P.ucas': 'MINA_UCAS',
+    'Mina_P.utoc': 'MINA_UTOC',
+    'info.json': '{"name":"Mina"}',
+  });
+  await f.install('OperaCSM', {
+    'Opera_P.pak': 'OPERA_PAK',
+    'Opera_P.ucas': 'OPERA_UCAS',
+    'Opera_P.utoc': 'OPERA_UTOC',
+    'info.json': '{"name":"Opera"}',
+  });
+  assert.equal(
+    fs.readFileSync(path.join(f.gamePath, 'Pagoda/Content/Paks/~mods/MinaCSM/info.json'), 'utf8'),
+    '{"name":"Mina"}'
+  );
+  assert.equal(
+    fs.readFileSync(path.join(f.gamePath, 'Pagoda/Content/Paks/~mods/OperaCSM/info.json'), 'utf8'),
+    '{"name":"Opera"}'
+  );
+
+  // 3. Pak + .sig archive must preserve .sig alongside .pak (e.g. Tekken 8 / Lies of P)
+  await f.install('SignedSkin', {
+    'Skin_P.pak': 'SKIN_PAK',
+    'Skin_P.sig': 'SKIN_SIG',
+  });
+  assert.equal(fs.readFileSync(path.join(f.gamePath, 'Pagoda/Content/Paks/~mods/Skin_P.sig'), 'utf8'), 'SKIN_SIG');
+});
+
+test('UE5 preflight auditor detects outdated replacer .utoc, version mismatch, missing IoStore companions, and avoids false positives on additive CSM mods', () => {
+  const dir = fs.mkdtempSync(path.join(root, 'ue5-audit-'));
+  const paksDir = path.join(dir, 'Pagoda/Content/Paks');
+  const modsDir = path.join(paksDir, '~mods');
+  fs.mkdirSync(modsDir, { recursive: true });
+
+  // Base game utoc v8 with SK_Charlie.uasset (0dd4...) only — skeleton/physics refactored away
+  const baseUtoc = buildSyntheticUtoc(8, '../../../Pagoda/Content/Pagoda/Characters/Player/', [
+    { subDir: 'Meshes', fileName: 'SK_Charlie.uasset', chunkIdHex: '0dd4453b44bac87e00000001' },
+    { subDir: 'Meshes', fileName: 'SK_Charlie_Body.uasset', chunkIdHex: 'aaaaaaaaaaaaaaaa00000001' },
+  ]);
+  const basePath = path.join(paksDir, 'Pagoda-Windows.utoc');
+  fs.writeFileSync(basePath, baseUtoc);
+  fs.writeFileSync(path.join(paksDir, 'Pagoda-Windows.sig'), 'SIG');
+
+  // 1. Outdated Demo replacer mod: matches SK_Charlie, but 3 missing vanilla core assets
+  const staleUtoc = buildSyntheticUtoc(8, '../../../Pagoda/Content/Pagoda/Characters/Player/', [
+    { subDir: 'Meshes', fileName: 'SK_Charlie.uasset', chunkIdHex: '0dd4453b44bac87e00000001' },
+    { subDir: 'Meshes', fileName: 'SK_Charlie_Skeleton.uasset', chunkIdHex: 'f4353be2855a269200000001' },
+    { subDir: 'Meshes', fileName: 'SK_Charlie_PhysicsAsset.uasset', chunkIdHex: 'bfc0fd4d29ad278b00000001' },
+    { subDir: 'Meshes', fileName: 'PBAP_Charlie.uasset', chunkIdHex: '92d126f1a897f97200000001' },
+  ]);
+  fs.writeFileSync(path.join(modsDir, 'OldDemo_P.utoc'), staleUtoc);
+  fs.writeFileSync(path.join(modsDir, 'OldDemo_P.ucas'), Buffer.alloc(64));
+  fs.writeFileSync(path.join(modsDir, 'OldDemo_P.pak'), Buffer.alloc(339));
+  const oldTime = new Date('2026-04-09T00:00:00Z');
+  fs.utimesSync(path.join(modsDir, 'OldDemo_P.utoc'), oldTime, oldTime);
+
+  // 2. Additive CSM mod (under /Mods/ + info.json): must NOT trigger stale warning!
+  const csmUtoc = buildSyntheticUtoc(8, '../../../Pagoda/Content/Mods/Mina/', [
+    { subDir: 'Meshes', fileName: 'SK_Mina.uasset', chunkIdHex: '111111111111111100000001' },
+    { subDir: 'Meshes', fileName: 'SK_Mina_Skeleton.uasset', chunkIdHex: '222222222222222200000001' },
+  ]);
+  fs.writeFileSync(path.join(modsDir, 'Mina_P.utoc'), csmUtoc);
+  fs.writeFileSync(path.join(modsDir, 'Mina_P.ucas'), Buffer.alloc(64));
+  fs.writeFileSync(path.join(modsDir, 'Mina_P.pak'), Buffer.alloc(339));
+  fs.writeFileSync(path.join(modsDir, 'Mina_P.sig'), 'SIG');
+
+  // 3. Version mismatch utoc (v6 on v8 game)
+  const wrongVerUtoc = buildSyntheticUtoc(6, '../../../Pagoda/Content/Pagoda/Characters/Player/', [
+    { subDir: 'Meshes', fileName: 'SK_Charlie.uasset', chunkIdHex: '0dd4453b44bac87e00000001' },
+  ]);
+  fs.writeFileSync(path.join(modsDir, 'OldEngine_P.utoc'), wrongVerUtoc);
+  fs.writeFileSync(path.join(modsDir, 'OldEngine_P.ucas'), Buffer.alloc(64));
+
+  // 4. Incomplete IoStore stub (.pak < 4KB without .utoc/.ucas)
+  fs.writeFileSync(path.join(modsDir, 'BrokenStub_P.pak'), Buffer.alloc(300));
+
+  const game = {
+    id: 'g1',
+    name: 'Dead as Disco',
+    engine: 'unreal',
+    installPath: dir,
+    modSubdir: 'Pagoda/Content/Paks/~mods',
+    profiles: [],
+  };
+  const mods = [
+    { id: 'm_stale', name: 'Kamen Rider (Latest Demo Update)', files: ['Pagoda/Content/Paks/~mods/OldDemo_P.utoc'] },
+    { id: 'm_csm', name: 'Mina CSM', files: ['Pagoda/Content/Paks/~mods/Mina_P.utoc', 'Pagoda/Content/Paks/~mods/info.json'] },
+    { id: 'm_ver', name: 'UE53 Mod', files: ['Pagoda/Content/Paks/~mods/OldEngine_P.utoc'] },
+    { id: 'm_stub', name: 'Broken Stub Mod', files: ['Pagoda/Content/Paks/~mods/BrokenStub_P.pak'] },
+  ];
+  const deployed = [
+    { modId: 'm_stale', relativePath: 'Pagoda/Content/Paks/~mods/OldDemo_P.utoc' },
+    { modId: 'm_stale', relativePath: 'Pagoda/Content/Paks/~mods/OldDemo_P.pak' },
+    { modId: 'm_csm', relativePath: 'Pagoda/Content/Paks/~mods/Mina_P.utoc' },
+    { modId: 'm_csm', relativePath: 'Pagoda/Content/Paks/~mods/Mina_P.pak' },
+    { modId: 'm_ver', relativePath: 'Pagoda/Content/Paks/~mods/OldEngine_P.utoc' },
+    { modId: 'm_stub', relativePath: 'Pagoda/Content/Paks/~mods/BrokenStub_P.pak' },
+  ];
+
+  const checks = inspectUnrealPakCompatibility(game, mods, deployed, []);
+  assert.ok(checks.some((c) => c.id === 'ue-utoc-stale-m_stale' && c.status === 'warn'), 'Must detect stale Demo replacer');
+  assert.equal(checks.some((c) => c.id === 'ue-utoc-stale-m_csm'), false, 'Must NOT false-positive on additive CSM mod');
+  assert.ok(checks.some((c) => c.id === 'ue-utoc-ver-m_ver' && c.status === 'fail'), 'Must detect IoStore version mismatch');
+  assert.ok(checks.some((c) => c.id === 'ue-iostore-incomplete' && c.status === 'fail'), 'Must detect incomplete IoStore stub');
+  assert.ok(checks.some((c) => c.id === 'ue-pak-missing-sig' && c.status === 'warn'), 'Must detect missing .sig on sig-checked game');
 });

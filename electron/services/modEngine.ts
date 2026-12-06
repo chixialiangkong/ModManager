@@ -2762,43 +2762,170 @@ export class ModEngine {
       const hasPak = allRelFiles.some((f) => /\.(pak|ucas|utoc)$/i.test(f));
 
       const ueMods = fs.existsSync(path.join(game.installPath, detectedBin64, 'ue4ss', 'Mods'))
-        ? `${detectedBin64}/ue4ss/Mods` : `${detectedBin64}/Mods`;
+        ? `${detectedBin64}/ue4ss/Mods`
+        : `${detectedBin64}/Mods`;
+      const logicBase = unrealProjectPrefix
+        ? `${unrealProjectPrefix}/Content/Paks/LogicMods`
+        : 'Content/Paks/LogicMods';
+      const pakTargetRel =
+        modSubdir || (unrealProjectPrefix ? `${unrealProjectPrefix}/Content/Paks/~mods` : 'Content/Paks/~mods');
+      const ensureUe4ssLuaEnabled = (luaModsRoot: string) => {
+        if (!fs.existsSync(luaModsRoot) || fs.existsSync(path.join(luaModsRoot, 'mods.txt'))) return;
+        for (const sub of fs.readdirSync(luaModsRoot, { withFileTypes: true })) {
+          if (!sub.isDirectory()) continue;
+          const subDir = path.join(luaModsRoot, sub.name);
+          const mainLua = path.join(subDir, 'Scripts', 'main.lua');
+          const enabledTxt = path.join(subDir, 'enabled.txt');
+          if (fs.existsSync(mainLua) && !fs.existsSync(enabledTxt)) {
+            fs.writeFileSync(enabledTxt, '', 'utf-8');
+          }
+        }
+      };
+
+      const hasTildeModsTop = topLower.has('~mods') || topLower.has('~mod');
+      const hasMixedUeRoots =
+        (topLower.has('mods') && (topLower.has('logicmods') || hasTildeModsTop || topLower.has('content'))) ||
+        (topLower.has('ue4ss') && (topLower.has('content') || topLower.has('logicmods') || hasTildeModsTop)) ||
+        (topLower.has('logicmods') && hasTildeModsTop) ||
+        ((topLower.has('content') || topLower.has('binaries')) &&
+          (topLower.has('ue4ss') || topLower.has('logicmods') || hasTildeModsTop || (hasUe4ssLua && topLower.has('mods'))));
+
       if (unrealProjectPrefix && topLower.has(unrealProjectPrefix.toLowerCase())) {
         copyDirRecursive(workDir, finalDir);
         autoBaseSubdir = '';
         autoRouteNote = `自动识别完整虚幻工程目录 (${unrealProjectPrefix}/) → /游戏根目录`;
+      } else if (hasMixedUeRoots) {
+        const routedParts: string[] = [];
+        for (const entry of topEntries) {
+          const lower = entry.name.toLowerCase();
+          const src = path.join(workDir, entry.name);
+          if (entry.isDirectory() && (lower === 'content' || lower === 'binaries')) {
+            const destBase = unrealProjectPrefix ? path.join(finalDir, unrealProjectPrefix) : finalDir;
+            copyDirRecursive(src, path.join(destBase, entry.name));
+            routedParts.push(`/${unrealProjectPrefix ? `${unrealProjectPrefix}/` : ''}${entry.name}`);
+          } else if (entry.isDirectory() && lower === 'ue4ss') {
+            copyDirRecursive(src, path.join(finalDir, detectedBin64, entry.name));
+            routedParts.push(`/${detectedBin64}/ue4ss`);
+          } else if (entry.isDirectory() && lower === 'mods' && hasUe4ssLua) {
+            const dest = path.join(finalDir, ueMods);
+            copyDirRecursive(src, dest);
+            ensureUe4ssLuaEnabled(dest);
+            routedParts.push(`/${ueMods}`);
+          } else if (entry.isDirectory() && lower === 'logicmods') {
+            copyDirRecursive(src, path.join(finalDir, logicBase));
+            routedParts.push(`/${logicBase}`);
+          } else if (entry.isDirectory() && (lower === '~mods' || lower === '~mod')) {
+            copyDirRecursive(src, path.join(finalDir, pakTargetRel));
+            routedParts.push(`/${pakTargetRel}`);
+          } else if (!entry.isDirectory() && /\.(pak|ucas|utoc|sig)$/i.test(entry.name)) {
+            const destDir = path.join(finalDir, pakTargetRel);
+            fs.mkdirSync(destDir, { recursive: true });
+            fs.copyFileSync(src, path.join(destDir, entry.name));
+            routedParts.push(`/${pakTargetRel}`);
+          } else if (
+            !entry.isDirectory() &&
+            /^(ue4ss-settings\.ini|dwmapi\.dll|ue4ss\.dll|xinput1_3\.dll)$/i.test(entry.name)
+          ) {
+            const destDir = path.join(finalDir, detectedBin64);
+            fs.mkdirSync(destDir, { recursive: true });
+            fs.copyFileSync(src, path.join(destDir, entry.name));
+            routedParts.push(`/${detectedBin64}`);
+          }
+        }
+        autoBaseSubdir = '';
+        autoRouteNote = `自动识别虚幻混合模组结构 → ${[...new Set(routedParts)].join(' + ')}`;
       } else if ((hasUe4ssCore || topLower.has('ue4ss')) && !topLower.has('binaries')) {
         const target = path.join(finalDir, detectedBin64);
         copyDirRecursive(workDir, target);
         autoBaseSubdir = detectedBin64;
         autoRouteNote = `自动识别 UE4SS 核心注入器 → /${detectedBin64}`;
       } else if (hasUe4ssLua && topLower.has('mods')) {
-        copyDirRecursive(path.join(workDir, 'Mods'), path.join(finalDir, ueMods));
+        const modsEntryName = topEntries.find((e) => e.name.toLowerCase() === 'mods')!.name;
+        const dest = path.join(finalDir, ueMods);
+        copyDirRecursive(path.join(workDir, modsEntryName), dest);
+        ensureUe4ssLuaEnabled(dest);
         autoBaseSubdir = ueMods;
+        autoRouteNote = `自动识别 UE4SS Lua 模组 → /${ueMods}`;
       } else if (hasUe4ssLua && !topLower.has('binaries')) {
         const luaSubdir = `${ueMods}/${sanitizeSegment(unwrappedFolderName || modSafeName)}`;
         const target = path.join(finalDir, luaSubdir);
-        copyDirRecursive(workDir, target);
-        autoBaseSubdir = ueMods;
-        autoRouteNote = `自动识别 UE4SS Lua 模组 → /${luaSubdir}`;
+        fs.mkdirSync(target, { recursive: true });
+        let routedExtraPak = false;
+        for (const rel of allRelFiles) {
+          const srcFile = path.join(workDir, rel);
+          if (/\.(pak|ucas|utoc|sig)$/i.test(rel)) {
+            const pakBase = /logic|modactor|bpmod|slotloader/i.test(path.basename(rel))
+              ? logicBase
+              : pakTargetRel;
+            const pakDest = path.join(finalDir, pakBase, path.basename(rel));
+            fs.mkdirSync(path.dirname(pakDest), { recursive: true });
+            fs.copyFileSync(srcFile, pakDest);
+            routedExtraPak = true;
+          } else {
+            const destFile = path.join(target, rel);
+            fs.mkdirSync(path.dirname(destFile), { recursive: true });
+            fs.copyFileSync(srcFile, destFile);
+          }
+        }
+        ensureUe4ssLuaEnabled(path.join(finalDir, ueMods));
+        autoBaseSubdir = routedExtraPak ? '' : ueMods;
+        autoRouteNote = routedExtraPak
+          ? `自动识别 UE4SS Lua + Blueprint 复合模组 → /${luaSubdir} + /${logicBase}`
+          : `自动识别 UE4SS Lua 模组 → /${luaSubdir}`;
       } else if (topLower.has('logicmods') && !topLower.has('content')) {
-        const logicBase = unrealProjectPrefix
-          ? `${unrealProjectPrefix}/Content/Paks/LogicMods`
-          : 'Content/Paks/LogicMods';
-        copyDirRecursive(path.join(workDir, topEntries.find((e) => e.name.toLowerCase() === 'logicmods')!.name), path.join(finalDir, logicBase));
+        copyDirRecursive(
+          path.join(workDir, topEntries.find((e) => e.name.toLowerCase() === 'logicmods')!.name),
+          path.join(finalDir, logicBase)
+        );
         autoBaseSubdir = logicBase;
         autoRouteNote = `自动识别 UE4SS Blueprint LogicMods → /${logicBase}`;
+      } else if (hasTildeModsTop && !topLower.has('content')) {
+        const modEntryName = topEntries.find((e) => /^~mods?$/i.test(e.name))!.name;
+        const target = path.join(finalDir, pakTargetRel);
+        copyDirRecursive(path.join(workDir, modEntryName), target);
+        autoBaseSubdir = pakTargetRel;
+        autoRouteNote = `自动识别虚幻 ~mods 目录 → /${pakTargetRel}`;
       } else if (hasPak && !topLower.has('content')) {
         const target = modSubdir ? path.join(finalDir, modSubdir) : finalDir;
         fs.mkdirSync(target, { recursive: true });
+        const hasCompanionMeta = allRelFiles.some((f) => {
+          const base = path.basename(f).toLowerCase();
+          if (/^(readme|license|changelog|credits|install|instructions)\b/.test(base)) return false;
+          if (base === 'manifest.json' || base === 'icon.png') return false;
+          return base === 'info.json' || /\.(json|ini|cfg|lua)$/i.test(base);
+        });
+        const seenPakNames = new Set<string>();
         for (const rel of allRelFiles) {
-          if (/\.(pak|ucas|utoc)$/i.test(rel)) {
-            const dest = path.join(target, path.basename(rel));
-            if (fs.existsSync(dest)) throw new Error(`安装包包含同名资源，请选择单一变体：${rel}`);
-            fs.copyFileSync(path.join(workDir, rel), dest);
+          if (/\.(pak|ucas|utoc|sig)$/i.test(rel)) {
+            const b = path.basename(rel).toLowerCase();
+            if (seenPakNames.has(b)) {
+              throw new Error(`安装包包含同名资源，请选择单一变体：${rel}`);
+            }
+            seenPakNames.add(b);
           }
         }
-        autoRouteNote = `自动识别虚幻 Pak 资源 → /${modSubdir || '游戏根目录'}`;
+        if (hasCompanionMeta) {
+          const modFolder = sanitizeSegment(unwrappedFolderName || modSafeName);
+          const subdirTarget = path.join(target, modFolder);
+          fs.mkdirSync(subdirTarget, { recursive: true });
+          for (const rel of allRelFiles) {
+            const base = path.basename(rel).toLowerCase();
+            if (/^(readme|license|changelog)\.(txt|md)$/i.test(base)) continue;
+            const dest = path.join(subdirTarget, rel);
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            fs.copyFileSync(path.join(workDir, rel), dest);
+          }
+          autoRouteNote = `自动识别虚幻 Pak + 配套元信息 → /${modSubdir || '游戏根目录'}/${modFolder}`;
+        } else {
+          for (const rel of allRelFiles) {
+            if (/\.(pak|ucas|utoc|sig)$/i.test(rel)) {
+              const dest = path.join(target, path.basename(rel));
+              if (fs.existsSync(dest)) throw new Error(`安装包包含同名资源，请选择单一变体：${rel}`);
+              fs.copyFileSync(path.join(workDir, rel), dest);
+            }
+          }
+          autoRouteNote = `自动识别虚幻 Pak 资源 → /${modSubdir || '游戏根目录'}`;
+        }
       } else if (topLower.has('content') || topLower.has('binaries')) {
         // Place Content/ or Binaries/ inside the Unreal project subfolder (e.g. b1/, Pal/, Phoenix/) if one exists!
         const target = unrealProjectPrefix ? path.join(finalDir, unrealProjectPrefix) : finalDir;
