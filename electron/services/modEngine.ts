@@ -50,6 +50,7 @@ import {
   runLaunchPreflight,
 } from './crashDiagnostics';
 import {
+  KNOWN_GAMES_DB,
   findSteamExecutable,
   getSteamHeaderUrl,
   getSteamHeroUrl,
@@ -1612,7 +1613,20 @@ export class ModEngine {
           continue;
         }
 
-        // 3. RimWorld About/About.xml
+        // 3. RimWorld About/About.xml or KCD mod.manifest
+        const kcdManifestPath = path.join(full, 'mod.manifest');
+        if (fs.existsSync(kcdManifestPath)) {
+          try {
+            const xml = fs.readFileSync(kcdManifestPath, 'utf-8');
+            const nameMatch = xml.match(/<name>([^<]+)<\/name>/i);
+            const idMatch = xml.match(/<modid>([^<]+)<\/modid>/i);
+            if (nameMatch?.[1]) registerTokens(nameMatch[1], relLabel);
+            if (idMatch?.[1]) registerTokens(idMatch[1], relLabel);
+          } catch {
+            // ignore
+          }
+          continue;
+        }
         const aboutXmlPath = path.join(full, 'About', 'About.xml');
         if (fs.existsSync(aboutXmlPath)) {
           try {
@@ -2186,6 +2200,56 @@ export class ModEngine {
 
   // ==================== Real nxm:// Link Installer ====================
 
+  private normalizeGameIdentity(raw: string): string {
+    return (raw || '')
+      .toLowerCase()
+      .replace(/\b(xvi|xv|xiv|xiii|xii|xi|ix|viii|vii|vi|iv|iii|ii)\b/g, (m) => {
+        const map: Record<string, string> = {
+          ii: '2', iii: '3', iv: '4', vi: '6', vii: '7', viii: '8',
+          ix: '9', xi: '11', xii: '12', xiii: '13', xiv: '14', xv: '15', xvi: '16',
+        };
+        return map[m] || m;
+      })
+      .replace(/\bv\s*$/i, '5')
+      .replace(
+        /\b(director'?s\s*cut|remastered|definitive\s*edition|complete\s*edition|goty|game\s*of\s*the\s*year|intergrade|anniversary\s*edition|ultimate\s*edition)\b/gi,
+        ''
+      )
+      .replace(/[^a-z0-9]+/g, '');
+  }
+
+  private matchGameByIdentity(
+    games: GameConfig[],
+    domainOrName: string
+  ): GameConfig | undefined {
+    const rawCompact = domainOrName.toLowerCase().replace(/[^a-z0-9]+/g, '');
+    const normTarget = this.normalizeGameIdentity(domainOrName);
+    const domainNoYear = rawCompact.replace(/(19|20)\d{2}$/, '');
+    if (!normTarget && !rawCompact) return undefined;
+
+    // Exact normalized match first
+    for (const g of games) {
+      const gRaw = g.name.toLowerCase().replace(/[^a-z0-9]+/g, '');
+      const gNorm = this.normalizeGameIdentity(g.name);
+      if (
+        (gRaw && (gRaw === rawCompact || (domainNoYear.length >= 6 && gRaw === domainNoYear))) ||
+        (gNorm && (gNorm === normTarget || gNorm === rawCompact || (domainNoYear.length >= 6 && gNorm === domainNoYear)))
+      ) {
+        return g;
+      }
+    }
+    // Safe containment match (e.g. "theelderscrollsvskyrimspecialedition" includes "skyrimspecialedition")
+    if (normTarget.length >= 6) {
+      for (const g of games) {
+        const gNorm = this.normalizeGameIdentity(g.name);
+        if (gNorm.length >= 6 && (gNorm.includes(normTarget) || normTarget.includes(gNorm))) {
+          return g;
+        }
+      }
+    }
+    return undefined;
+  }
+
   async installFromNxmUrl(rawUrl: string, preferredGameId?: string): Promise<InstalledMod | null> {
     const u = new URL(rawUrl.trim());
     if (u.protocol !== 'nxm:') {
@@ -2201,14 +2265,95 @@ export class ModEngine {
     const key = u.searchParams.get('key') || undefined;
     const expires = u.searchParams.get('expires') || undefined;
 
-    // Match game by nexusDomain or fallback to preferredGameId
+    // 6-tier bulletproof target game matching for ALL PC games (including non-Workshop Steam & brand-new releases!):
+    // 1. Exact nexusDomain match
+    // 2. Active waiting-browser task referencing this exact domain/modId
+    // 3. Curated KNOWN_GAMES_DB lookup by nexusDomain -> matches Steam AppID or aliases (even if user renamed game in Chinese!)
+    // 4. Compact / Roman-numeral / edition-stripped game name match (e.g. "Hades II" <-> "hades2", "Dead as Disco" <-> "deadasdisco")
+    // 5. Nexus GraphQL official game name lookup (e.g. "gta5" -> "Grand Theft Auto V", "newvegas" -> "Fallout: New Vegas")
+    // 6. Currently selected game in UI (preferredGameId) — ONLY if it doesn't already belong to a DIFFERENT Nexus domain!
+    const waitingByUrl = Array.from(this.tasks.values()).find(
+      (t) =>
+        t.status === 'waiting-browser' &&
+        t.fallbackUrl &&
+        new RegExp(`/${gameDomain}/mods/${modId}(?:[/?#]|$)`, 'i').test(t.fallbackUrl)
+    );
+    const matchedByDomain = this.state.games.find(
+      (g) => g.nexusDomain?.toLowerCase() === gameDomain
+    );
+    const matchedByWaiting =
+      !matchedByDomain && waitingByUrl
+        ? this.state.games.find((g) => g.id === waitingByUrl.gameId)
+        : undefined;
+    const knownMeta =
+      !matchedByDomain && !matchedByWaiting
+        ? KNOWN_GAMES_DB.find((k) => k.nexusDomain?.toLowerCase() === gameDomain)
+        : undefined;
+    const matchedByKnown = knownMeta
+      ? this.state.games.find(
+          (g) =>
+            (knownMeta.steamAppId && g.steamAppId === knownMeta.steamAppId) ||
+            this.matchGameByIdentity([g], knownMeta.name) !== undefined ||
+            knownMeta.aliases.some((a) => g.name.toLowerCase() === a.toLowerCase())
+        )
+      : undefined;
+    const matchedByName =
+      !matchedByDomain && !matchedByWaiting && !matchedByKnown
+        ? this.matchGameByIdentity(this.state.games, gameDomain)
+        : undefined;
+
+    let matchedByGraphql: GameConfig | undefined;
+    if (!matchedByDomain && !matchedByWaiting && !matchedByKnown && !matchedByName) {
+      try {
+        const remoteGame = await this.online.resolveNexusGame(
+          gameDomain,
+          undefined,
+          this.state.settings.nexusApiKey
+        );
+        if (remoteGame?.name) {
+          matchedByGraphql = this.matchGameByIdentity(this.state.games, remoteGame.name);
+        }
+      } catch {
+        // non-fatal offline fallback
+      }
+    }
+
+    const preferredCandidate = preferredGameId
+      ? this.state.games.find((g) => g.id === preferredGameId)
+      : undefined;
+    const matchedByPreferred =
+      !matchedByDomain &&
+      !matchedByWaiting &&
+      !matchedByKnown &&
+      !matchedByName &&
+      !matchedByGraphql &&
+      preferredCandidate &&
+      (!preferredCandidate.nexusDomain ||
+        preferredCandidate.nexusDomain.toLowerCase() === gameDomain)
+        ? preferredCandidate
+        : undefined;
+
     const targetGame =
-      this.state.games.find((g) => g.nexusDomain?.toLowerCase() === gameDomain) ||
-      (preferredGameId ? this.state.games.find((g) => g.id === preferredGameId) : undefined) ||
-      this.state.games[0];
+      matchedByDomain ||
+      matchedByWaiting ||
+      matchedByKnown ||
+      matchedByName ||
+      matchedByGraphql ||
+      matchedByPreferred;
 
     if (!targetGame) {
-      throw new Error('游戏库为空，请先添加一个游戏再使用 nxm:// 一键安装。');
+      throw new Error(
+        `游戏库中未找到对应 Nexus 域名「${gameDomain}」的游戏（已拦截，避免误装到其他游戏）。请先添加该游戏或在游戏配置中填写 Nexus 域名「${gameDomain}」后重试。`
+      );
+    }
+
+    // Auto-persist resolved nexusDomain onto the game so future nxm:// & update checks match instantaneously!
+    if (!targetGame.nexusDomain && targetGame !== matchedByPreferred) {
+      targetGame.nexusDomain = gameDomain;
+      this.saveState();
+    } else if (!targetGame.nexusDomain && matchedByPreferred) {
+      targetGame.nexusDomain = gameDomain;
+      this.saveState();
     }
 
     const resolved = await this.online.resolveNexusDownloadUrl(
@@ -2388,10 +2533,11 @@ export class ModEngine {
         if (engineRoots.has(singleLower)) {
           break;
         }
-        // Keep Witcher 3 modXXX/content, Bannerlord <Mod>/SubModule.xml, and RimWorld <Mod>/About/About.xml intact!
+        // Keep Witcher 3 modXXX/content, Bannerlord <Mod>/SubModule.xml, KCD <Mod>/mod.manifest, and RimWorld <Mod>/About/About.xml intact!
         const singlePath = path.join(workDir, singleName);
         if (
           fs.existsSync(path.join(singlePath, 'SubModule.xml')) ||
+          fs.existsSync(path.join(singlePath, 'mod.manifest')) ||
           fs.existsSync(path.join(singlePath, 'About', 'About.xml')) ||
           (/^mod[a-z0-9_-]+$/i.test(singleName) && fs.existsSync(path.join(singlePath, 'content')))
         ) {
@@ -2635,6 +2781,13 @@ export class ModEngine {
         copyDirRecursive(workDir, target);
         autoBaseSubdir = ueMods;
         autoRouteNote = `自动识别 UE4SS Lua 模组 → /${luaSubdir}`;
+      } else if (topLower.has('logicmods') && !topLower.has('content')) {
+        const logicBase = unrealProjectPrefix
+          ? `${unrealProjectPrefix}/Content/Paks/LogicMods`
+          : 'Content/Paks/LogicMods';
+        copyDirRecursive(path.join(workDir, topEntries.find((e) => e.name.toLowerCase() === 'logicmods')!.name), path.join(finalDir, logicBase));
+        autoBaseSubdir = logicBase;
+        autoRouteNote = `自动识别 UE4SS Blueprint LogicMods → /${logicBase}`;
       } else if (hasPak && !topLower.has('content')) {
         const target = modSubdir ? path.join(finalDir, modSubdir) : finalDir;
         fs.mkdirSync(target, { recursive: true });
@@ -2744,6 +2897,12 @@ export class ModEngine {
         copyDirRecursive(workDir, path.join(finalDir, modBase, folderName));
         autoBaseSubdir = modBase;
         autoRouteNote = `自动识别骑马与砍杀 2 模组 → /${modBase}/${folderName}`;
+      } else if (fs.existsSync(path.join(workDir, 'mod.manifest'))) {
+        const modBase = modSubdir || 'Mods';
+        const folderName = sanitizeSegment(unwrappedFolderName || modSafeName);
+        copyDirRecursive(workDir, path.join(finalDir, modBase, folderName));
+        autoBaseSubdir = modBase;
+        autoRouteNote = `自动识别 CryEngine / 天国：拯救 模组 → /${modBase}/${folderName}`;
       } else if (fs.existsSync(path.join(workDir, 'About', 'About.xml'))) {
         const modBase = modSubdir || 'Mods';
         const folderName = sanitizeSegment(unwrappedFolderName || modSafeName);

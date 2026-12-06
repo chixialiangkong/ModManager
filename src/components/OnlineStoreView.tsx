@@ -176,6 +176,7 @@ export const OnlineStoreView: React.FC<OnlineStoreViewProps> = ({
   }, [query]);
 
   const catalogReqSeqRef = useRef(0);
+  const autoBoundNexusDomainRef = useRef<Set<string>>(new Set());
 
   const loadCatalog = useCallback(async () => {
     const reqId = ++catalogReqSeqRef.current;
@@ -223,6 +224,17 @@ export const OnlineStoreView: React.FC<OnlineStoreViewProps> = ({
       setTotal(res.total);
       setCategories(res.categories);
       setResolvedNexusLabel(res.resolvedDomain || '');
+      // Silently persist the resolved official Nexus domain onto the game so nxm:// & updates work for EVERY game!
+      if (
+        source === 'nexus' &&
+        res.resolvedDomain &&
+        !game.nexusDomain &&
+        !/nexusmods\.com\//i.test(debouncedQuery) &&
+        !autoBoundNexusDomainRef.current.has(game.id)
+      ) {
+        autoBoundNexusDomainRef.current.add(game.id);
+        void starApi.updateGame(game.id, { nexusDomain: res.resolvedDomain }).catch(() => {});
+      }
     } catch (err) {
       if (reqId !== catalogReqSeqRef.current) return;
       setItems([]);

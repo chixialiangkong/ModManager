@@ -358,3 +358,130 @@ test('crash log analyzer decodes UTF-16LE logs, identifies SMAPI / Console handl
   assert.ok(sample.findings.length > 0);
   assert.equal(fs.existsSync(path.join(f.gamePath, 'BepInEx', 'LogOutput.log')), false);
 });
+
+test('nxm:// routes by compact game name (not games[0]), auto-saves nexusDomain, and prompts New Build / Old variant wizard', async (t) => {
+  const dir = fs.mkdtempSync(path.join(root, 'nxm-match-'));
+  const discoPath = path.join(dir, 'Dead as Disco');
+  const dataDir = path.join(dir, 'state');
+  fs.mkdirSync(discoPath, { recursive: true });
+
+  const prompts = [];
+  const eng = new ModEngine(dataDir, false, {
+    onInstallPrompt: (p) => prompts.push(p),
+  });
+  const disco = eng.addGame({
+    name: 'Dead as Disco',
+    engine: 'unreal',
+    modSubdir: 'Pagoda/Content/Paks/~mods',
+    installPath: discoPath,
+    deployMethod: 'copy',
+    nexusDomain: '',
+  });
+
+  const zip = new AdmZip();
+  zip.addFile('New Build/KurotoDan_P.pak', Buffer.from('NEW_PAK'));
+  zip.addFile('New Build/KurotoDan_P.ucas', Buffer.from('NEW_UCAS'));
+  zip.addFile('Old/Dan_P.pak', Buffer.from('OLD_PAK'));
+  const url = await serve(t, zip.toBuffer());
+
+  eng.online.resolveNexusDownloadUrl = async () => ({
+    downloadUrl: url,
+    mirrors: [{ name: 'Local', shortName: 'Local', url }],
+    fileName: 'KamenRider.zip',
+    version: '1.00',
+    modName: 'Kamen Rider Genm',
+    author: 'Tester',
+    summary: 'Demo',
+  });
+
+  // Trigger nxm://deadasdisco/... with NO preferredGameId and empty nexusDomain on Dead as Disco!
+  const res = await eng.installFromNxmUrl('nxm://deadasdisco/mods/99/files/123?key=abc&expires=999');
+  assert.equal(res, null, 'New Build / Old archive should pause for interactive variant selection');
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].kind, 'variants');
+  assert.equal(prompts[0].gameId, disco.id, 'Must route to Dead as Disco, NOT Lethal Company!');
+  assert.equal(eng.getState().games.find((g) => g.id === disco.id).nexusDomain, 'deadasdisco');
+
+  const newBuildOpt = prompts[0].groups[0].options.find((o) => /new build/i.test(o.name));
+  assert.ok(newBuildOpt && newBuildOpt.defaultSelected, 'New Build should be selected by default');
+  const installed = await eng.resolvePendingModInstall(prompts[0].pendingId, {
+    mode: 'apply-options',
+    selectedOptionIds: [newBuildOpt.id],
+  });
+  assert.equal(installed.gameId, disco.id);
+  assert.equal(
+    fs.readFileSync(path.join(discoPath, 'Pagoda/Content/Paks/~mods/KurotoDan_P.pak'), 'utf8'),
+    'NEW_PAK'
+  );
+  assert.equal(fs.existsSync(path.join(discoPath, 'Pagoda/Content/Paks/~mods/Dan_P.pak')), false);
+});
+
+test('universal non-Workshop nxm:// matching handles Roman numerals, editions, Steam AppID aliases, blocks wrong-game contamination, and routes KCD2 mod.manifest', async (t) => {
+  const dir = fs.mkdtempSync(path.join(root, 'nxm-universal-'));
+  const dataDir = path.join(dir, 'state');
+  const eng = new ModEngine(dataDir, false);
+
+  const mkGame = (name, engine, modSubdir, extra = {}) => {
+    const p = path.join(dir, name.replace(/[^a-z0-9]/gi, '_'));
+    fs.mkdirSync(p, { recursive: true });
+    return eng.addGame({ name, engine, modSubdir, installPath: p, deployMethod: 'copy', nexusDomain: '', ...extra });
+  };
+
+  const ff7 = mkGame('FINAL FANTASY VII REMAKE INTERGRADE', 'unreal', 'End/Content/Paks/~mods');
+  const tsushima = mkGame("Ghost of Tsushima DIRECTOR'S CUT", 'universal', 'Mods');
+  const gta = mkGame('侠盗猎车手5', 'universal', 'mods', { steamAppId: '271590' });
+  const kcd2 = mkGame('Kingdom Come: Deliverance II', 'universal', 'Mods');
+  const stardew = mkGame('Stardew Valley', 'universal', 'Mods', { nexusDomain: 'stardewvalley' });
+
+  const makePayloadUrl = async (files) => {
+    const z = new AdmZip();
+    for (const [k, v] of Object.entries(files)) z.addFile(k, Buffer.from(v));
+    return serve(t, z.toBuffer());
+  };
+
+  const ff7Url = await makePayloadUrl({ 'CloudOutfit_P.pak': 'FF7_PAK' });
+  const tsushimaUrl = await makePayloadUrl({ 'ReshadeFix.ini': 'GOT_INI' });
+  const gtaUrl = await makePayloadUrl({ 'handling.meta': 'GTA_META' });
+  const kcd2Url = await makePayloadUrl({ 'UnlimitedSaving/mod.manifest': '<kcd_mod><info><name>UnlimitedSaving</name></info></kcd_mod>' });
+
+  const urlByDomain = {
+    finalfantasy7remake: ff7Url,
+    ghostoftsushima: tsushimaUrl,
+    gta5: gtaUrl,
+    kingdomcomedeliverance2: kcd2Url,
+  };
+  eng.online.resolveNexusDownloadUrl = async (domain, modId) => ({
+    downloadUrl: urlByDomain[domain],
+    mirrors: [{ name: 'Local', shortName: 'Local', url: urlByDomain[domain] }],
+    fileName: `${domain}_${modId}.zip`,
+    version: '1.0',
+    modName: `Mod_${domain}`,
+    author: 'Tester',
+    summary: 'Test',
+  });
+  eng.online.resolveNexusGame = async () => null;
+
+  // 1. Roman VII + Intergrade suffix -> matches FF7 Remake
+  const m1 = await eng.installFromNxmUrl('nxm://finalfantasy7remake/mods/10/files/1');
+  assert.equal(m1.gameId, ff7.id);
+  assert.equal(fs.readFileSync(path.join(ff7.installPath, 'End/Content/Paks/~mods/CloudOutfit_P.pak'), 'utf8'), 'FF7_PAK');
+
+  // 2. DIRECTOR'S CUT suffix -> matches Ghost of Tsushima
+  const m2 = await eng.installFromNxmUrl('nxm://ghostoftsushima/mods/11/files/1');
+  assert.equal(m2.gameId, tsushima.id);
+
+  // 3. Chinese-named game matched via KNOWN_GAMES_DB Steam AppID -> matches GTA V
+  const m3 = await eng.installFromNxmUrl('nxm://gta5/mods/12/files/1');
+  assert.equal(m3.gameId, gta.id);
+
+  // 4. Roman II + KCD2 mod.manifest preserves mod folder under Mods/UnlimitedSaving/mod.manifest
+  const m4 = await eng.installFromNxmUrl('nxm://kingdomcomedeliverance2/mods/13/files/1');
+  assert.equal(m4.gameId, kcd2.id);
+  assert.ok(fs.existsSync(path.join(kcd2.installPath, 'Mods/UnlimitedSaving/mod.manifest')));
+
+  // 5. Unknown domain while Stardew Valley (nexusDomain='stardewvalley') is active MUST refuse rather than contaminate Stardew!
+  await assert.rejects(
+    eng.installFromNxmUrl('nxm://completelyunknowngame999/mods/14/files/1', stardew.id),
+    /未找到对应 Nexus 域名/
+  );
+});

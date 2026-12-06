@@ -47,6 +47,16 @@ const STANDARD_ENGINE_DIRS = new Set([
   'i18n',
   'locale',
   'locales',
+  'archive',
+  'r6',
+  'red4ext',
+  'bin',
+  'engine',
+  'nativepc',
+  'modules',
+  'lml',
+  'dlc',
+  'about',
   'docs',
   'doc',
   'readme',
@@ -67,10 +77,10 @@ const IGNORED_TOP_DIRS = new Set([
 ]);
 
 const VARIANT_NAME_REGEX =
-  /(^\d{1,2}[\s._-]|option|optional|version|variant|preset|default|standard|alt\b|alternative|main\b|core\b|lite\b|full\b|patch\b|addons?\b|extra\b|1k\b|2k\b|4k\b|8k\b|no[\s_-]|without[\s_-]|with[\s_-]|可选|版本|分支|默认|标准|主体|核心|高配|低配|汉化|原版|补丁|可选组件)/i;
+  /(^\d{1,2}[\s._-]|option|optional|version|variant|preset|default|standard|alt\b|alternative|main\b|core\b|lite\b|full\b|patch\b|addons?\b|extra\b|1k\b|2k\b|4k\b|8k\b|no[\s_-]|without[\s_-]|with[\s_-]|new[\s_-]?build|old(\s*build|\s*version)?\b|legacy\b|latest\b|updated?\b|demo\b|classic\b|可选|版本|分支|默认|标准|主体|核心|高配|低配|汉化|原版|补丁|可选组件|新版|旧版|最新)/i;
 
 const DEFAULT_VARIANT_HINT_REGEX =
-  /(^00[\s._-]|^01[\s._-]|core|main|default|standard|base|required|主体|核心|必装|默认|标准)/i;
+  /(^00[\s._-]|^01[\s._-]|core|main|default|standard|base|required|new[\s_-]?build|latest|current|updated|主体|核心|必装|默认|标准|新版|最新)/i;
 
 function walkRelativeFiles(rootDir: string, base = ''): string[] {
   const out: string[] = [];

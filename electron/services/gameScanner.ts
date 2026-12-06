@@ -368,11 +368,20 @@ export const KNOWN_GAMES_DB: KnownGameMeta[] = [
     nexusDomain: 'stellarblade',
   },
   {
+    steamAppId: '3404260',
+    name: 'Dead as Disco',
+    aliases: ['dead as disco', 'deadasdisco'],
+    engine: 'unreal',
+    modSubdir: 'Pagoda/Content/Paks/~mods',
+    nexusDomain: 'deadasdisco',
+  },
+  {
     steamAppId: '1468810',
     name: '鬼谷八荒 Tale of Immortal',
     aliases: ['tale of immortal', '鬼谷八荒'],
     engine: 'universal',
     modSubdir: 'Mods',
+    nexusDomain: 'taleofimmortal',
   },
   {
     steamAppId: '838350',
@@ -380,6 +389,7 @@ export const KNOWN_GAMES_DB: KnownGameMeta[] = [
     aliases: ['the scroll of taiwu', 'taiwu', '太吾绘卷'],
     engine: 'universal',
     modSubdir: 'Mod',
+    nexusDomain: 'thescrolloftaiwu',
   },
   {
     steamAppId: '1189490',
@@ -408,6 +418,7 @@ export const KNOWN_GAMES_DB: KnownGameMeta[] = [
     aliases: ["hero's adventure", '大侠立志传'],
     engine: 'bepinex',
     modSubdir: 'BepInEx/plugins',
+    nexusDomain: 'herosadventure',
   },
   {
     steamAppId: '2001120',
@@ -415,6 +426,7 @@ export const KNOWN_GAMES_DB: KnownGameMeta[] = [
     aliases: ['split fiction', '双影奇境', '幻裂奇境'],
     engine: 'unreal',
     modSubdir: 'Split/Content/Paks/~mods',
+    nexusDomain: 'splitfiction',
   },
   {
     steamAppId: '1426210',
@@ -422,6 +434,7 @@ export const KNOWN_GAMES_DB: KnownGameMeta[] = [
     aliases: ['it takes two', '双人成行'],
     engine: 'unreal',
     modSubdir: 'Nuts/Content/Paks/~mods',
+    nexusDomain: 'ittakestwo',
   },
   {
     steamAppId: '1593500',
@@ -458,9 +471,10 @@ export const KNOWN_GAMES_DB: KnownGameMeta[] = [
   {
     steamAppId: '1888930',
     name: 'The Last of Us Part I',
-    aliases: ['the last of us', '最后的生还者', '美末'],
+    aliases: ['the last of us', 'the last of us part i', '最后的生还者', '美末'],
     engine: 'universal',
     modSubdir: 'Mods',
+    nexusDomain: 'thelastofuspart1',
   },
   {
     steamAppId: '2277560',
@@ -468,6 +482,7 @@ export const KNOWN_GAMES_DB: KnownGameMeta[] = [
     aliases: ['wuchang', '明末', '明末渊虚之羽', '明末：渊虚之羽'],
     engine: 'unreal',
     modSubdir: 'Project_Plague/Content/Paks/~mods',
+    nexusDomain: 'wuchangfallenfeathers',
   },
   {
     steamAppId: '646570',
@@ -498,6 +513,7 @@ export const KNOWN_GAMES_DB: KnownGameMeta[] = [
     aliases: ['balatro', '小丑牌'],
     engine: 'universal',
     modSubdir: 'Mods',
+    nexusDomain: 'balatro',
   },
   {
     steamAppId: '1942280',
@@ -505,6 +521,7 @@ export const KNOWN_GAMES_DB: KnownGameMeta[] = [
     aliases: ['brotato', '土豆兄弟'],
     engine: 'universal',
     modSubdir: 'mods',
+    nexusDomain: 'brotato',
   },
   {
     steamAppId: '1868140',
@@ -512,6 +529,7 @@ export const KNOWN_GAMES_DB: KnownGameMeta[] = [
     aliases: ['dave the diver', '潜水员戴夫'],
     engine: 'bepinex',
     modSubdir: 'BepInEx/plugins',
+    nexusDomain: 'davethediver',
   },
   {
     steamAppId: '289070',
@@ -541,6 +559,7 @@ export const KNOWN_GAMES_DB: KnownGameMeta[] = [
     aliases: ['sons of the forest', '森林之子'],
     engine: 'universal',
     modSubdir: 'Mods',
+    nexusDomain: 'sonsoftheforest',
   },
   {
     steamAppId: '1203220',
@@ -571,6 +590,7 @@ export const KNOWN_GAMES_DB: KnownGameMeta[] = [
     aliases: ['forza horizon 5', '极限竞速地平线5', '地平线5'],
     engine: 'universal',
     modSubdir: 'Mods',
+    nexusDomain: 'forzahorizon5',
   },
   {
     steamAppId: '227300',
@@ -578,6 +598,297 @@ export const KNOWN_GAMES_DB: KnownGameMeta[] = [
     aliases: ['euro truck simulator 2', 'ets2', '欧洲卡车模拟2', '欧卡2'],
     engine: 'universal',
     modSubdir: 'mod',
+    nexusDomain: 'eurotrucksimulator2',
+  },
+  // Popular Non-Workshop Steam Games (Nexus Mods heavy)
+  {
+    steamAppId: '1903340',
+    name: 'Clair Obscur: Expedition 33',
+    aliases: ['clair obscur', 'expedition 33', '光与影', '33号远征队', '光与影：33号远征队'],
+    engine: 'unreal',
+    modSubdir: 'Sandfall/Content/Paks/~mods',
+    nexusDomain: 'clairobscurexpedition33',
+  },
+  {
+    steamAppId: '2623190',
+    name: 'The Elder Scrolls IV: Oblivion Remastered',
+    aliases: ['oblivion remastered', '上古卷轴4重制版', '老滚4重制版'],
+    engine: 'unreal',
+    modSubdir: 'OblivionRemastered/Content/Paks/~mods',
+    nexusDomain: 'oblivionremastered',
+  },
+  {
+    steamAppId: '1771300',
+    name: 'Kingdom Come: Deliverance II',
+    aliases: ['kingdom come deliverance 2', 'kcd2', '天国拯救2', '天国：拯救2'],
+    engine: 'universal',
+    modSubdir: 'Mods',
+    nexusDomain: 'kingdomcomedeliverance2',
+  },
+  {
+    steamAppId: '379430',
+    name: 'Kingdom Come: Deliverance',
+    aliases: ['kingdom come deliverance', 'kcd', '天国拯救', '天国：拯救'],
+    engine: 'universal',
+    modSubdir: 'Mods',
+    nexusDomain: 'kingdomcomedeliverance',
+  },
+  {
+    steamAppId: '1643320',
+    name: 'S.T.A.L.K.E.R. 2: Heart of Chornobyl',
+    aliases: ['stalker 2', '潜行者2', '潜行者 2'],
+    engine: 'unreal',
+    modSubdir: 'Stalker2/Content/Paks/~mods',
+    nexusDomain: 'stalker2heartofchornobyl',
+  },
+  {
+    steamAppId: '2054970',
+    name: "Dragon's Dogma 2",
+    aliases: ['dragons dogma 2', 'dd2', '龙之信条2', '龙之信条 2'],
+    engine: 're-engine',
+    modSubdir: 'natives',
+    nexusDomain: 'dragonsdogma2',
+  },
+  {
+    steamAppId: '601150',
+    name: 'Devil May Cry 5',
+    aliases: ['devil may cry 5', 'dmc5', '鬼泣5', '鬼泣 5'],
+    engine: 're-engine',
+    modSubdir: 'natives',
+    nexusDomain: 'devilmaycry5',
+  },
+  {
+    steamAppId: '1364780',
+    name: 'Street Fighter 6',
+    aliases: ['street fighter 6', 'sf6', '街头霸王6', '街霸6'],
+    engine: 're-engine',
+    modSubdir: 'natives',
+    nexusDomain: 'streetfighter6',
+  },
+  {
+    steamAppId: '952060',
+    name: 'Resident Evil 3',
+    aliases: ['resident evil 3', 're3', '生化危机3'],
+    engine: 're-engine',
+    modSubdir: 'natives',
+    nexusDomain: 'residentevil32020',
+  },
+  {
+    steamAppId: '1196590',
+    name: 'Resident Evil Village',
+    aliases: ['resident evil village', 're8', '生化危机8', '生化危机：村庄'],
+    engine: 're-engine',
+    modSubdir: 'natives',
+    nexusDomain: 'residentevilvillage',
+  },
+  {
+    steamAppId: '1627720',
+    name: 'Lies of P',
+    aliases: ['lies of p', '匹诺曹的谎言'],
+    engine: 'unreal',
+    modSubdir: 'LiesofP/Content/Paks/~mods',
+    nexusDomain: 'liesofp',
+  },
+  {
+    steamAppId: '2124490',
+    name: 'SILENT HILL 2',
+    aliases: ['silent hill 2', '寂静岭2', '寂静岭 2'],
+    engine: 'unreal',
+    modSubdir: 'SHProto/Content/Paks/~mods',
+    nexusDomain: 'silenthill2',
+  },
+  {
+    steamAppId: '1462040',
+    name: 'FINAL FANTASY VII REMAKE INTERGRADE',
+    aliases: ['final fantasy vii remake', 'ff7 remake', 'ff7r', '最终幻想7重制版'],
+    engine: 'unreal',
+    modSubdir: 'End/Content/Paks/~mods',
+    nexusDomain: 'finalfantasy7remake',
+  },
+  {
+    steamAppId: '2909400',
+    name: 'FINAL FANTASY VII REBIRTH',
+    aliases: ['final fantasy vii rebirth', 'ff7 rebirth', '最终幻想7重生'],
+    engine: 'unreal',
+    modSubdir: 'End/Content/Paks/~mods',
+    nexusDomain: 'finalfantasy7rebirth',
+  },
+  {
+    steamAppId: '2515020',
+    name: 'FINAL FANTASY XVI',
+    aliases: ['final fantasy xvi', 'ff16', '最终幻想16'],
+    engine: 'universal',
+    modSubdir: 'data',
+    nexusDomain: 'finalfantasy16',
+  },
+  {
+    steamAppId: '2161700',
+    name: 'Persona 3 Reload',
+    aliases: ['persona 3 reload', 'p3r', '女神异闻录3'],
+    engine: 'unreal',
+    modSubdir: 'P3R/Content/Paks/~mods',
+    nexusDomain: 'persona3reload',
+  },
+  {
+    steamAppId: '2679460',
+    name: 'Metaphor: ReFantazio',
+    aliases: ['metaphor refantazio', '暗喻幻想'],
+    engine: 'universal',
+    modSubdir: 'Mods',
+    nexusDomain: 'metaphorrefantazio',
+  },
+  {
+    steamAppId: '1778820',
+    name: 'TEKKEN 8',
+    aliases: ['tekken 8', '铁拳8', '铁拳 8'],
+    engine: 'unreal',
+    modSubdir: 'Polaris/Content/Paks/~mods',
+    nexusDomain: 'tekken8',
+  },
+  {
+    steamAppId: '2651280',
+    name: "Marvel's Spider-Man 2",
+    aliases: ['spider-man 2', '漫威蜘蛛侠2', '蜘蛛侠2'],
+    engine: 'universal',
+    modSubdir: 'Mods',
+    nexusDomain: 'marvelsspiderman2',
+  },
+  {
+    steamAppId: '2420110',
+    name: 'Horizon Forbidden West Complete Edition',
+    aliases: ['horizon forbidden west', '地平线西之绝境', '地平线：西之绝境'],
+    engine: 'universal',
+    modSubdir: 'Mods',
+    nexusDomain: 'horizonforbiddenwest',
+  },
+  {
+    steamAppId: '22380',
+    name: 'Fallout: New Vegas',
+    aliases: ['fallout new vegas', 'fnv', '辐射新维加斯', '辐射：新维加斯'],
+    engine: 'bethesda',
+    modSubdir: 'Data',
+    nexusDomain: 'newvegas',
+  },
+  {
+    steamAppId: '22370',
+    name: 'Fallout 3',
+    aliases: ['fallout 3', '辐射3'],
+    engine: 'bethesda',
+    modSubdir: 'Data',
+    nexusDomain: 'fallout3',
+  },
+  {
+    steamAppId: '2622380',
+    name: 'ELDEN RING NIGHTREIGN',
+    aliases: ['elden ring nightreign', 'nightreign', '艾尔登法环黑夜君临', '黑夜君临'],
+    engine: 'universal',
+    modSubdir: 'Game/mods',
+    nexusDomain: 'eldenringnightreign',
+  },
+  {
+    steamAppId: '2183900',
+    name: 'Warhammer 40,000: Space Marine 2',
+    aliases: ['space marine 2', '星际战士2', '战锤40k星际战士2'],
+    engine: 'universal',
+    modSubdir: 'client_pc/root/paks/client/default',
+    nexusDomain: 'warhammer40000spacemarine2',
+  },
+  {
+    steamAppId: '1845910',
+    name: 'Dragon Age: The Veilguard',
+    aliases: ['dragon age the veilguard', '龙腾世纪影障守护者'],
+    engine: 'universal',
+    modSubdir: 'Mods',
+    nexusDomain: 'dragonagetheveilguard',
+  },
+  {
+    steamAppId: '534380',
+    name: 'Dying Light 2 Stay Human',
+    aliases: ['dying light 2', '消逝的光芒2'],
+    engine: 'universal',
+    modSubdir: 'ph/source',
+    nexusDomain: 'dyinglight2',
+  },
+  {
+    steamAppId: '208650',
+    name: 'Batman: Arkham Knight',
+    aliases: ['batman arkham knight', '蝙蝠侠阿卡姆骑士'],
+    engine: 'universal',
+    modSubdir: 'DLC',
+    nexusDomain: 'batmanarkhamknight',
+  },
+  {
+    steamAppId: '848450',
+    name: 'Subnautica: Below Zero',
+    aliases: ['subnautica below zero', '深海迷航零度之下'],
+    engine: 'bepinex',
+    modSubdir: 'BepInEx/plugins',
+    thunderstoreCommunity: 'subnautica-below-zero',
+    nexusDomain: 'subnauticabelowzero',
+  },
+  {
+    steamAppId: '2531310',
+    name: 'The Last of Us Part II Remastered',
+    aliases: ['the last of us part ii', 'the last of us part 2', '最后的生还者2', '美末2'],
+    engine: 'universal',
+    modSubdir: 'Mods',
+    nexusDomain: 'thelastofuspart2',
+  },
+  {
+    steamAppId: '1030300',
+    name: 'Hollow Knight: Silksong',
+    aliases: ['silksong', '空洞骑士丝之歌', '丝之歌'],
+    engine: 'bepinex',
+    modSubdir: 'BepInEx/plugins',
+    nexusDomain: 'hollowknightsilksong',
+  },
+  {
+    steamAppId: '870780',
+    name: 'Control Ultimate Edition',
+    aliases: ['control', '控制'],
+    engine: 'universal',
+    modSubdir: 'data_packfiles',
+    nexusDomain: 'control',
+  },
+  {
+    steamAppId: '356190',
+    name: 'Middle-earth: Shadow of War',
+    aliases: ['shadow of war', '中土世界战争之影'],
+    engine: 'universal',
+    modSubdir: 'Mods',
+    nexusDomain: 'middleearthshadowofwar',
+  },
+  {
+    steamAppId: '1328670',
+    name: 'Mass Effect Legendary Edition',
+    aliases: ['mass effect legendary edition', '质量效应传奇版'],
+    engine: 'universal',
+    modSubdir: 'Game',
+    nexusDomain: 'masseffectlegendaryedition',
+  },
+  {
+    steamAppId: '1971870',
+    name: 'Mortal Kombat 1',
+    aliases: ['mortal kombat 1', 'mk1', '真人快打1'],
+    engine: 'unreal',
+    modSubdir: 'MK12/Content/Paks/~mods',
+    nexusDomain: 'mortalkombat1',
+  },
+  {
+    steamAppId: '1774580',
+    name: 'STAR WARS Jedi: Survivor',
+    aliases: ['jedi survivor', '星球大战绝地幸存者'],
+    engine: 'unreal',
+    modSubdir: 'SwGame/Content/Paks/~mods',
+    nexusDomain: 'starwarsjedisurvivor',
+  },
+  {
+    steamAppId: '1501750',
+    name: 'Lords of the Fallen',
+    aliases: ['lords of the fallen', '堕落之主'],
+    engine: 'unreal',
+    modSubdir: 'LOTF2/Content/Paks/~mods',
+    nexusDomain: 'lordsofthefallen2023',
   },
 ];
 
@@ -624,12 +935,24 @@ function findUnrealPaksSubdir(gameDir: string): string | null {
     if (fs.existsSync(path.join(gameDir, 'Content', 'Paks'))) {
       return 'Content/Paks/~mods';
     }
-    // Check 1-level child like Pal/Content/Paks, b1/Content/Paks, SB/Content/Paks
+    // Check 1-level (Pal/Content/Paks, b1/Content/Paks, Sandfall/Content/Paks, End/Content/Paks, Stalker2/Content/Paks...)
+    // and 2-level (Game/<Proj>/Content/Paks)
     for (const entry of fs.readdirSync(gameDir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       if (entry.name.toLowerCase() === 'engine') continue;
-      if (fs.existsSync(path.join(gameDir, entry.name, 'Content', 'Paks'))) {
+      const lvl1 = path.join(gameDir, entry.name);
+      if (fs.existsSync(path.join(lvl1, 'Content', 'Paks'))) {
         return `${entry.name}/Content/Paks/~mods`;
+      }
+      try {
+        for (const sub of fs.readdirSync(lvl1, { withFileTypes: true })) {
+          if (!sub.isDirectory() || sub.name.toLowerCase() === 'engine') continue;
+          if (fs.existsSync(path.join(lvl1, sub.name, 'Content', 'Paks'))) {
+            return `${entry.name}/${sub.name}/Content/Paks/~mods`;
+          }
+        }
+      } catch {
+        // ignore
       }
     }
   } catch {
@@ -667,8 +990,33 @@ function detectEngineFromDisk(
     }
 
     const unrealSub = findUnrealPaksSubdir(gameDir);
-    if (unrealSub || topNames.has('engine')) {
-      return { engine: 'unreal', modSubdir: unrealSub || 'Content/Paks/~mods' };
+    if (unrealSub) {
+      return { engine: 'unreal', modSubdir: unrealSub };
+    }
+
+    // Specific non-Workshop popular game layouts before generic Engine/ fallback
+    if (fs.existsSync(path.join(gameDir, 'archive', 'pc', 'content'))) {
+      return { engine: 'universal', modSubdir: 'archive/pc/mod' };
+    }
+    if (fs.existsSync(path.join(gameDir, 'GAMEDATA', 'PCBANKS'))) {
+      return { engine: 'universal', modSubdir: 'GAMEDATA/PCBANKS/MODS' };
+    }
+    if (fs.existsSync(path.join(gameDir, 'Modules', 'Native'))) {
+      return { engine: 'universal', modSubdir: 'Modules' };
+    }
+    if (fs.existsSync(path.join(gameDir, 'content', 'content0'))) {
+      return { engine: 'universal', modSubdir: 'mods' };
+    }
+    if (fs.existsSync(path.join(gameDir, 'chunk', 'chunk0.bin'))) {
+      return { engine: 'universal', modSubdir: 'nativePC' };
+    }
+    if (fs.existsSync(path.join(gameDir, 'Engine', 'Engine.pak'))) {
+      // CryEngine (Kingdom Come: Deliverance 1/2)
+      return { engine: 'universal', modSubdir: 'Mods' };
+    }
+
+    if (topNames.has('engine')) {
+      return { engine: 'unreal', modSubdir: 'Content/Paks/~mods' };
     }
 
     if (

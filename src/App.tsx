@@ -70,6 +70,10 @@ export const App: React.FC = () => {
     null
   );
   const shownSlowDownloadTipRef = useRef(false);
+  const activeGameIdRef = useRef<string>('');
+  useEffect(() => {
+    activeGameIdRef.current = activeGameId;
+  }, [activeGameId]);
 
   const refreshState = useCallback(async () => {
     const state = await starApi.getState();
@@ -123,7 +127,7 @@ export const App: React.FC = () => {
         description: '正在向 Nexus 请求下载链接并自动安装...',
       });
       starApi
-        .installFromNxmUrl(ev.rawUrl)
+        .installFromNxmUrl(ev.rawUrl, activeGameIdRef.current || undefined)
         .then(async (mod) => {
           const state = await refreshState();
           if (mod) {

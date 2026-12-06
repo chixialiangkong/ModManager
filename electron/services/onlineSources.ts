@@ -528,7 +528,7 @@ export class OnlineSourcesService {
     return json.data as T;
   }
 
-  private async resolveNexusGame(
+  async resolveNexusGame(
     explicitDomain: string,
     gameName?: string,
     apiKey?: string
