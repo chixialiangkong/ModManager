@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import type { DownloadMirror, OnlineModItem, OnlineModVersion } from '../../shared/types';
+import type {
+  DownloadMirror,
+  NexusRequirementItem,
+  OnlineModItem,
+  OnlineModVersion,
+} from '../../shared/types';
 import { smartFetch } from './httpClient';
 import { lookupChineseGameViaBaike, matchKnownGame } from './gameScanner';
 import type { TranslatorService } from './translator';
@@ -645,9 +650,32 @@ export class OnlineSourcesService {
     updatedAt?: string | null;
     modCategory?: { name?: string | null } | null;
     game?: { domainName?: string | null; name?: string | null } | null;
+    modRequirements?: {
+      nexusRequirements?: {
+        nodes?: Array<{
+          modId?: string | number | null;
+          modName?: string | null;
+          url?: string | null;
+          notes?: string | null;
+          externalRequirement?: boolean | null;
+        }> | null;
+      } | null;
+    } | null;
   }, fallbackDomain: string): OnlineModItem {
     const domain = m.game?.domainName || fallbackDomain;
     const catName = m.modCategory?.name || 'Nexus Mods';
+    const rawReqs = m.modRequirements?.nexusRequirements?.nodes ?? [];
+    const nexusRequirements: NexusRequirementItem[] = rawReqs
+      .filter((r) => Boolean(r?.modName))
+      .map((r) => ({
+        modId: Number(r.modId || 0),
+        modName: String(r.modName || '').trim(),
+        domain,
+        notes: r.notes ? String(r.notes).trim() : undefined,
+        url: r.url ? String(r.url).trim() : undefined,
+        external: Boolean(r.externalRequirement) || !Number(r.modId || 0),
+      }));
+
     return {
       id: `nexus_${domain}_${m.modId}`,
       source: 'nexus',
@@ -664,6 +692,7 @@ export class OnlineSourcesService {
       packageUrl: `https://www.nexusmods.com/${domain}/mods/${m.modId}`,
       updatedAt: m.updatedAt || new Date().toISOString(),
       dependencies: [],
+      nexusRequirements: nexusRequirements.length > 0 ? nexusRequirements : undefined,
       nexusModId: m.modId,
       nexusDomain: domain,
     };
@@ -762,6 +791,17 @@ export class OnlineSourcesService {
           updatedAt?: string | null;
           modCategory?: { name?: string | null } | null;
           game?: { domainName?: string | null; name?: string | null } | null;
+          modRequirements?: {
+            nexusRequirements?: {
+              nodes?: Array<{
+                modId?: string | number | null;
+                modName?: string | null;
+                url?: string | null;
+                notes?: string | null;
+                externalRequirement?: boolean | null;
+              }> | null;
+            } | null;
+          } | null;
         }>;
       };
     }>(
@@ -780,6 +820,11 @@ export class OnlineSourcesService {
             updatedAt
             modCategory { name }
             game { domainName name }
+            modRequirements {
+              nexusRequirements {
+                nodes { modId modName url notes externalRequirement }
+              }
+            }
           }
         }
       }`,
@@ -807,8 +852,19 @@ export class OnlineSourcesService {
     modId: number,
     apiKey = ''
   ): Promise<OnlineModItem | null> {
-    // 1. Public GraphQL v2 lookup (works WITH OR WITHOUT API Key!)
+    // 1. Public GraphQL v2 lookup (works WITH OR WITHOUT API Key, and includes modRequirements!)
     try {
+      const resolvedGame = await this.resolveNexusGame(domain, undefined, apiKey);
+      const filter: Record<string, unknown> = resolvedGame?.id
+        ? {
+            gameId: [{ value: String(resolvedGame.id), op: 'EQUALS' }],
+            modId: [{ value: String(modId), op: 'EQUALS' }],
+          }
+        : {
+            gameDomainName: [{ value: domain.trim().toLowerCase(), op: 'EQUALS' }],
+            modId: [{ value: String(modId), op: 'EQUALS' }],
+          };
+
       const data = await this.nexusGraphql<{
         mods?: {
           nodes?: Array<{
@@ -824,6 +880,17 @@ export class OnlineSourcesService {
             updatedAt?: string | null;
             modCategory?: { name?: string | null } | null;
             game?: { domainName?: string | null; name?: string | null } | null;
+            modRequirements?: {
+              nexusRequirements?: {
+                nodes?: Array<{
+                  modId?: string | number | null;
+                  modName?: string | null;
+                  url?: string | null;
+                  notes?: string | null;
+                  externalRequirement?: boolean | null;
+                }> | null;
+              } | null;
+            } | null;
           }>;
         };
       }>(
@@ -833,15 +900,15 @@ export class OnlineSourcesService {
               modId name summary description author version downloads endorsements pictureUrl updatedAt
               modCategory { name }
               game { domainName name }
+              modRequirements {
+                nexusRequirements {
+                  nodes { modId modName url notes externalRequirement }
+                }
+              }
             }
           }
         }`,
-        {
-          filter: {
-            gameDomainName: [{ value: domain.trim().toLowerCase(), op: 'EQUALS' }],
-            modId: [{ value: String(modId), op: 'EQUALS' }],
-          },
-        },
+        { filter },
         apiKey
       );
       const node = data?.mods?.nodes?.[0];
@@ -913,27 +980,51 @@ export class OnlineSourcesService {
               name: string;
               file_name: string;
               version: string;
-              category_name?: string;
+              category_id?: number;
+              category_name?: string | null;
               size_kb?: number;
               description?: string;
               is_primary?: boolean;
               uploaded_time?: string;
+              uploaded_timestamp?: number;
             }>;
           };
+          // Nexus category_id: 1=MAIN, 2=UPDATE, 3=OPTIONAL, 5=MISCELLANEOUS (4=OLD_VERSION, 6=DELETED/null, 7=ARCHIVED!)
+          const ACTIVE_CAT_IDS = new Set([1, 2, 3, 5]);
+          const ACTIVE_CAT_NAMES = new Set(['MAIN', 'UPDATE', 'OPTIONAL', 'MISCELLANEOUS']);
           return (data.files || [])
-            .filter((f) => f.category_name !== 'ARCHIVED' && f.category_name !== 'OLD_VERSION')
+            .filter((f) => {
+              if (typeof f.category_id === 'number') {
+                return ACTIVE_CAT_IDS.has(f.category_id);
+              }
+              const cat = (f.category_name || '').toUpperCase();
+              return Boolean(cat && ACTIVE_CAT_NAMES.has(cat));
+            })
             .map((f) => ({
               fileId: f.file_id,
               name: f.name || f.file_name,
               fileName: f.file_name,
               version: f.version || '1.0.0',
-              categoryName: f.category_name || 'MAIN',
+              categoryName: (f.category_name || (f.category_id === 1 ? 'MAIN' : 'OPTIONAL')).toUpperCase(),
               sizeKb: f.size_kb || 0,
               description: f.description,
-              isPrimary: f.is_primary,
+              isPrimary: Boolean(f.is_primary),
               uploadedTime: f.uploaded_time,
+              _ts: f.uploaded_timestamp || (f.uploaded_time ? Date.parse(f.uploaded_time) / 1000 : 0),
             }))
-            .sort((a, b) => (b.isPrimary ? 1 : 0) - (a.isPrimary ? 1 : 0));
+            .sort((a, b) => {
+              if (Boolean(b.isPrimary) !== Boolean(a.isPrimary)) {
+                return b.isPrimary ? 1 : -1;
+              }
+              const mainA = a.categoryName === 'MAIN' ? 1 : 0;
+              const mainB = b.categoryName === 'MAIN' ? 1 : 0;
+              if (mainB !== mainA) return mainB - mainA;
+              const devA = /for developers|for modders|source code|\bdebug\b|\bpdb\b/i.test(`${a.name} ${a.fileName}`) ? 1 : 0;
+              const devB = /for developers|for modders|source code|\bdebug\b|\bpdb\b/i.test(`${b.name} ${b.fileName}`) ? 1 : 0;
+              if (devA !== devB) return devA - devB;
+              return (b._ts || 0) - (a._ts || 0);
+            })
+            .map(({ _ts: _unused, ...rest }) => rest);
         }
       } catch {
         // fallback to public GraphQL v2
@@ -965,25 +1056,68 @@ export class OnlineSourcesService {
       apiKey
     );
 
+    const ACTIVE_GQL_CATS = new Set(['MAIN', 'UPDATE', 'OPTIONAL', 'MISCELLANEOUS']);
     return (data?.modFiles ?? [])
       .filter((f) => {
         const cat = (f.category || '').toUpperCase();
-        return cat !== 'REMOVED' && cat !== 'ARCHIVED' && cat !== 'OLD_VERSION';
+        return Boolean(cat && ACTIVE_GQL_CATS.has(cat));
       })
       .map((f) => {
         const bytes = Number(f.sizeInBytes || 0);
+        const cat = (f.category || 'MAIN').toUpperCase();
         return {
           fileId: f.fileId,
           name: f.name || f.uri || `File #${f.fileId}`,
           fileName: f.uri || f.name || `mod-${modId}-${f.fileId}.zip`,
           version: f.version || '1.0.0',
-          categoryName: (f.category || 'MAIN').toUpperCase(),
+          categoryName: cat,
           sizeKb: Math.round(bytes / 1024),
-          isPrimary: Boolean(f.primary) || (f.category || '').toUpperCase() === 'MAIN',
+          isPrimary: Boolean(f.primary),
           uploadedTime: f.date ? new Date(f.date * 1000).toISOString() : undefined,
+          _ts: f.date || 0,
         };
       })
-      .sort((a, b) => (b.isPrimary ? 1 : 0) - (a.isPrimary ? 1 : 0));
+      .sort((a, b) => {
+        if (Boolean(b.isPrimary) !== Boolean(a.isPrimary)) {
+          return b.isPrimary ? 1 : -1;
+        }
+        const mainA = a.categoryName === 'MAIN' ? 1 : 0;
+        const mainB = b.categoryName === 'MAIN' ? 1 : 0;
+        if (mainB !== mainA) return mainB - mainA;
+        const devA = /for developers|for modders|source code|\bdebug\b|\bpdb\b/i.test(`${a.name} ${a.fileName}`) ? 1 : 0;
+        const devB = /for developers|for modders|source code|\bdebug\b|\bpdb\b/i.test(`${b.name} ${b.fileName}`) ? 1 : 0;
+        if (devA !== devB) return devA - devB;
+        return (b._ts || 0) - (a._ts || 0);
+      })
+      .map(({ _ts: _unused, ...rest }) => rest);
+  }
+
+  /**
+   * Resolve the best active MAIN file URL (?tab=files&file_id=...&nmm=1) for Free-account browser download.
+   */
+  async getNexusPrimaryDownloadPageUrl(
+    domain: string,
+    modId: number,
+    apiKey = ''
+  ): Promise<{ url: string; fileId?: number; fileName?: string }> {
+    const base = `https://www.nexusmods.com/${domain}/mods/${modId}`;
+    try {
+      const files = await this.getNexusModFiles(domain, modId, apiKey);
+      const primary =
+        files.find((f) => f.isPrimary) ??
+        files.find((f) => f.categoryName === 'MAIN') ??
+        files[0];
+      if (primary?.fileId) {
+        return {
+          url: `${base}?tab=files&file_id=${primary.fileId}&nmm=1`,
+          fileId: primary.fileId,
+          fileName: primary.fileName,
+        };
+      }
+    } catch {
+      // fall through to files tab
+    }
+    return { url: `${base}?tab=files` };
   }
 
   async resolveNexusDownloadUrl(
@@ -1002,6 +1136,7 @@ export class OnlineSourcesService {
     author: string;
     summary: string;
     iconUrl?: string;
+    nexusRequirements?: NexusRequirementItem[];
   }> {
     if (!apiKey) {
       throw new Error(
@@ -1012,22 +1147,23 @@ export class OnlineSourcesService {
     const headers = this.nexusHeaders(apiKey);
     const modInfo = await this.fetchNexusModInfo(domain, modId, apiKey);
 
-    let targetFileId = fileId;
+    let candidateFiles: Array<{ fileId: number; fileName: string; version: string }> = [];
     let fileName = `nexus-${modId}.zip`;
     let version = modInfo?.version || '1.0.0';
 
-    if (!targetFileId) {
+    if (fileId) {
+      candidateFiles = [{ fileId, fileName, version }];
+    } else {
       const files = await this.getNexusModFiles(domain, modId, apiKey);
-      const primary =
-        files.find((f) => f.isPrimary) ??
-        files.find((f) => f.categoryName === 'MAIN') ??
-        files[0];
-      if (!primary) {
+      if (files.length === 0) {
         throw new Error('该 Nexus Mod 暂无可下载的主文件。');
       }
-      targetFileId = primary.fileId;
-      fileName = primary.fileName;
-      version = primary.version || version;
+      // Try up to 3 active files in priority order in case Nexus CDN has already purged an older entry (404)
+      candidateFiles = files.slice(0, 3).map((f) => ({
+        fileId: f.fileId,
+        fileName: f.fileName,
+        version: f.version || version,
+      }));
     }
 
     const queryParts: string[] = [];
@@ -1035,10 +1171,31 @@ export class OnlineSourcesService {
     if (nxmExpires) queryParts.push(`expires=${encodeURIComponent(nxmExpires)}`);
     const qs = queryParts.length > 0 ? `?${queryParts.join('&')}` : '';
 
-    const linkRes = await smartFetch(
-      `https://api.nexusmods.com/v1/games/${encodeURIComponent(domain)}/mods/${modId}/files/${targetFileId}/download_link.json${qs}`,
-      { headers, timeoutMs: 15000 }
-    );
+    let linkRes: Awaited<ReturnType<typeof smartFetch>> | null = null;
+    let chosenCandidate = candidateFiles[0];
+
+    for (let idx = 0; idx < candidateFiles.length; idx++) {
+      const cand = candidateFiles[idx];
+      chosenCandidate = cand;
+      const attempt = await smartFetch(
+        `https://api.nexusmods.com/v1/games/${encodeURIComponent(domain)}/mods/${modId}/files/${cand.fileId}/download_link.json${qs}`,
+        { headers, timeoutMs: 15000 }
+      );
+      linkRes = attempt;
+      if (attempt.status === 404 && idx < candidateFiles.length - 1) {
+        // File vanished from Nexus CDN — silently fall back to next active file
+        continue;
+      }
+      break;
+    }
+
+    const targetFileId = chosenCandidate.fileId;
+    fileName = chosenCandidate.fileName;
+    version = chosenCandidate.version;
+
+    if (!linkRes) {
+      throw new Error('无法连接 Nexus CDN 下载接口。');
+    }
 
     if (linkRes.status === 403) {
       throw new Error(
@@ -1075,6 +1232,7 @@ export class OnlineSourcesService {
       author: modInfo?.author || 'Nexus Creator',
       summary: modInfo?.summary || '从 Nexus Mods 安装',
       iconUrl: modInfo?.iconUrl,
+      nexusRequirements: modInfo?.nexusRequirements,
     };
   }
 

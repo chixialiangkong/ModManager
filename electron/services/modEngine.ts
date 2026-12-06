@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import type {
@@ -22,6 +23,9 @@ import type {
   GameProfile,
   InstalledMod,
   ModUpdateInfo,
+  NexusRequirementItem,
+  NexusRequirementsInstallResult,
+  NexusRequirementStatus,
   OnlineModItem,
   PendingModInstallPrompt,
   PosterSearchResult,
@@ -87,16 +91,30 @@ const ROOT_LOADER_FILENAMES = new Set([
   'dxgi.dll',
   'version.dll',
   'bink2w64.dll',
+  'binkw64.dll',
   'xinput1_3.dll',
   'd3d11.dll',
+  'dsound.dll',
   'dwmapi.dll',
+  'dwrite.dll',
   'd3dcompiler_46e.dll',
   'reshade.ini',
   'enbseries.ini',
   'enblocal.ini',
   'skse64_loader.exe',
+  'skse_loader.exe',
+  'sksevr_loader.exe',
   'f4se_loader.exe',
   'sfse_loader.exe',
+  'nvse_loader.exe',
+  'fose_loader.exe',
+  'obse_loader.exe',
+  'stardewmoddingapi.exe',
+  'modengine2_launcher.exe',
+  'launchmod_eldenring.bat',
+  'loader.dll',
+  'scripthookv.dll',
+  'scripthookrdr2.dll',
   'ue4ss.dll',
 ]);
 
@@ -754,10 +772,111 @@ export class ModEngine {
 
   // ==================== Framework Detection & One-Click Install ====================
 
+  private getBethesdaGameMeta(game: GameConfig): {
+    label: string;
+    iniName: string;
+    myGamesFolder: string;
+    loaderExe: string;
+    seName: string;
+    seGuideUrl: string;
+    needsArchiveIni: boolean;
+  } {
+    const idStr = `${game.steamAppId || ''} ${game.nexusDomain || ''} ${game.name}`.toLowerCase();
+    if (/489830|skyrim/.test(idStr)) {
+      return {
+        label: 'Skyrim SE/AE',
+        iniName: 'SkyrimCustom.ini',
+        myGamesFolder: 'Skyrim Special Edition',
+        loaderExe: 'skse64_loader.exe',
+        seName: 'SKSE64 脚本扩展框架',
+        seGuideUrl: 'https://www.nexusmods.com/skyrimspecialedition/mods/30379',
+        needsArchiveIni: false,
+      };
+    }
+    if (/377160|fallout\s*4|fallout4/.test(idStr)) {
+      return {
+        label: 'Fallout 4',
+        iniName: 'Fallout4Custom.ini',
+        myGamesFolder: 'Fallout4',
+        loaderExe: 'f4se_loader.exe',
+        seName: 'F4SE 辐射4 脚本扩展框架',
+        seGuideUrl: 'https://www.nexusmods.com/fallout4/mods/42147',
+        needsArchiveIni: true,
+      };
+    }
+    if (/22380|new\s*vegas|newvegas/.test(idStr)) {
+      return {
+        label: 'Fallout: New Vegas',
+        iniName: 'FalloutCustom.ini',
+        myGamesFolder: 'FalloutNV',
+        loaderExe: 'nvse_loader.exe',
+        seName: 'xNVSE 新维加斯脚本扩展框架',
+        seGuideUrl: 'https://github.com/xNVSE/NVSE/releases',
+        needsArchiveIni: true,
+      };
+    }
+    if (/22330|oblivion/.test(idStr)) {
+      return {
+        label: 'Oblivion',
+        iniName: 'Oblivion.ini',
+        myGamesFolder: 'Oblivion',
+        loaderExe: 'obse_loader.exe',
+        seName: 'OBSE 上古卷轴4 脚本扩展框架',
+        seGuideUrl: 'https://github.com/llde/xOBSE/releases',
+        needsArchiveIni: true,
+      };
+    }
+    return {
+      label: 'Starfield',
+      iniName: 'StarfieldCustom.ini',
+      myGamesFolder: 'Starfield',
+      loaderExe: 'sfse_loader.exe',
+      seName: 'SFSE 星空脚本扩展框架',
+      seGuideUrl: 'https://www.nexusmods.com/starfield/mods/106',
+      needsArchiveIni: true,
+    };
+  }
+
+  private getReFrameworkAssetFilter(game: GameConfig): { filter?: RegExp; tag: string } {
+    const idStr = `${game.steamAppId || ''} ${game.nexusDomain || ''} ${game.name}`.toLowerCase();
+    if (/2246340|wilds|荒野/.test(idStr)) return { filter: /^MHWILDS\.zip$/i, tag: 'MHWILDS' };
+    if (/1446780|rise|崛起/.test(idStr)) return { filter: /^MHR\.zip$/i, tag: 'MHR' };
+    if (/2050650|residentevil4|re4|生化危机\s*4/.test(idStr)) return { filter: /^RE4\.zip$/i, tag: 'RE4' };
+    if (/883710|residentevil2|re2|生化危机\s*2/.test(idStr)) return { filter: /^RE2\.zip$/i, tag: 'RE2' };
+    if (/952060|residentevil3|re3|生化危机\s*3/.test(idStr)) return { filter: /^RE3\.zip$/i, tag: 'RE3' };
+    if (/1196590|village|re8|生化危机\s*8/.test(idStr)) return { filter: /^RE8\.zip$/i, tag: 'RE8' };
+    if (/418370|biohazard|re7|生化危机\s*7/.test(idStr)) return { filter: /^RE7\.zip$/i, tag: 'RE7' };
+    if (/2054970|dragonsdogma2|dd2|龙之信条/.test(idStr)) return { filter: /^DD2\.zip$/i, tag: 'DD2' };
+    if (/601150|dmc5|devil\s*may\s*cry/.test(idStr)) return { filter: /^DMC5\.zip$/i, tag: 'DMC5' };
+    if (/1364780|streetfighter6|sf6|街霸/.test(idStr)) return { filter: /^SF6\.zip$/i, tag: 'SF6' };
+    return { filter: undefined, tag: 'RE Engine' };
+  }
+
+  private getBepInExPackageSpec(game: GameConfig): { owner: string; pkgName: string; label: string } {
+    const slug = (game.thunderstoreCommunity || game.nexusDomain || '').toLowerCase();
+    if (slug.includes('valheim')) {
+      return { owner: 'denikson', pkgName: 'BepInExPack_Valheim', label: 'BepInExPack Valheim' };
+    }
+    if (slug.includes('v-rising') || slug.includes('vrising')) {
+      return { owner: 'BepInEx', pkgName: 'BepInExPack_V_Rising', label: 'BepInExPack V Rising (IL2CPP)' };
+    }
+    if (slug.includes('subnautica')) {
+      return { owner: 'toebeann', pkgName: 'BepInExPack_Subnautica', label: 'BepInExPack Subnautica' };
+    }
+    if (slug.includes('riskofrain2')) {
+      return { owner: 'bbepis', pkgName: 'BepInExPack', label: 'BepInExPack RoR2' };
+    }
+    if (slug.includes('dyson')) {
+      return { owner: 'xiaoye97', pkgName: 'BepInEx', label: 'BepInEx (戴森球计划)' };
+    }
+    return { owner: 'BepInEx', pkgName: 'BepInExPack', label: 'BepInEx 5 核心框架' };
+  }
+
   checkFrameworksForGame(gameId: string): FrameworkStatusItem[] {
     const game = this.getGameOrThrow(gameId);
     const root = game.installPath && fs.existsSync(game.installPath) ? game.installPath : '';
     const mods = this.state.modsByGame[gameId] ?? [];
+    const gameSig = `${game.steamAppId || ''} ${game.nexusDomain || ''} ${game.name}`.toLowerCase();
 
     const hasModNamed = (pattern: RegExp) =>
       mods.some((m) => pattern.test(m.name) || (m.fullName && pattern.test(m.fullName)));
@@ -766,21 +885,21 @@ export class ModEngine {
       const corePath =
         (root && findFileInTree(root, 'bepinex.core.dll', 4)) ||
         (root && fs.existsSync(path.join(root, 'winhttp.dll')) ? 'winhttp.dll' : null);
-      const isValheim = game.thunderstoreCommunity?.toLowerCase() === 'valheim';
+      const spec = this.getBepInExPackageSpec(game);
 
       return [
         {
           id: 'bepinex',
-          name: isValheim ? 'BepInExPack Valheim' : 'BepInEx 5 核心框架',
+          name: spec.label,
           subtitle: 'Unity 游戏 Mod 加载器（winhttp.dll + doorstop）',
           description:
-            '绝大多数 Unity / Thunderstore 模组的运行前置。将自动解压部署至游戏根目录，无需手动覆盖文件。',
-          installed: Boolean(corePath) || hasModNamed(/bepinexpack/i),
-          detectedPath: corePath || (hasModNamed(/bepinexpack/i) ? '已入库（待部署）' : undefined),
+            '绝大多数 Unity / Thunderstore 模组的运行前置。将自动匹配当前游戏拉取正确版本并部署至游戏根目录。',
+          installed: Boolean(corePath) || hasModNamed(/bepinexpack|bepinex/i),
+          detectedPath: corePath || (hasModNamed(/bepinexpack|bepinex/i) ? '已入库（待部署）' : undefined),
           canAutoInstall: true,
-          installLabel: '一键下载安装 BepInEx',
+          installLabel: `一键安装 ${spec.label}`,
           targetHint: '游戏根目录 (/)',
-          guideUrl: 'https://thunderstore.io/c/lethal-company/p/BepInEx/BepInExPack/',
+          guideUrl: `https://thunderstore.io/c/${game.thunderstoreCommunity || 'lethal-company'}/p/${spec.owner}/${spec.pkgName}/`,
         },
       ];
     }
@@ -808,7 +927,7 @@ export class ModEngine {
         {
           id: 'unreal-mods-dir',
           name: '~mods 资产挂载目录',
-          subtitle: 'Content/Paks/~mods',
+          subtitle: game.modSubdir || 'Content/Paks/~mods',
           description: '虚幻引擎常规 .pak / .ucas / .utoc 替换类模组的标准生效目录。',
           installed: Boolean(paksModsPath),
           detectedPath: paksModsPath || undefined,
@@ -820,54 +939,77 @@ export class ModEngine {
     }
 
     if (game.engine === 'bethesda') {
-      const sfse = root ? findFileInTree(root, 'sfse_loader.exe', 2) : null;
-      const skse = root ? findFileInTree(root, 'skse64_loader.exe', 2) : null;
-      const iniFile = root ? path.join(root, 'StarfieldCustom.ini') : '';
-      const hasArchiveIni =
-        Boolean(iniFile && fs.existsSync(iniFile)) &&
-        fs.readFileSync(iniFile, 'utf-8').includes('bInvalidateOlderFiles=1');
+      const bMeta = this.getBethesdaGameMeta(game);
+      const loaderFound = root
+        ? findFileInTree(root, bMeta.loaderExe, 2) ||
+          findFileInTree(root, 'skse64_loader.exe', 2) ||
+          findFileInTree(root, 'f4se_loader.exe', 2) ||
+          findFileInTree(root, 'sfse_loader.exe', 2) ||
+          findFileInTree(root, 'nvse_loader.exe', 2)
+        : null;
 
-      return [
-        {
-          id: 'bethesda-archive',
-          name: 'Archive Invalidation 松散文件开关',
-          subtitle: 'bInvalidateOlderFiles=1',
-          description:
-            'Bethesda 引擎加载 Data/ 目录下松散材质与模型 Mod 必须开启此 INI 配置，否则 Mod 不会生效。',
-          installed: hasArchiveIni,
-          detectedPath: hasArchiveIni ? 'StarfieldCustom.ini' : undefined,
-          canAutoInstall: true,
-          installLabel: '一键写入生效配置',
-          targetHint: '游戏根目录 / StarfieldCustom.ini',
-        },
+      const myGamesIni = path.join(os.homedir(), 'Documents', 'My Games', bMeta.myGamesFolder, bMeta.iniName);
+      const rootIni = root ? path.join(root, bMeta.iniName) : '';
+      const checkIniValid = (p: string) => {
+        try {
+          return Boolean(p && fs.existsSync(p) && /bInvalidateOlderFiles\s*=\s*1/i.test(fs.readFileSync(p, 'utf-8')));
+        } catch {
+          return false;
+        }
+      };
+      const detectedIni = checkIniValid(myGamesIni)
+        ? `Documents/My Games/${bMeta.myGamesFolder}/${bMeta.iniName}`
+        : checkIniValid(rootIni)
+          ? bMeta.iniName
+          : undefined;
+
+      const items: FrameworkStatusItem[] = [
         {
           id: 'script-extender',
-          name: 'SFSE / SKSE 脚本扩展框架',
-          subtitle: 'DLL 插件加载前置',
+          name: bMeta.seName,
+          subtitle: `${bMeta.loaderExe} · DLL 插件加载与启动前置`,
           description:
-            '需要 DLL 注入的高级 Mod 依赖 Script Extender（SFSE / SKSE），可从 Nexus 或官方发布页获取后直接拖入并指定部署到“游戏根目录”。',
-          installed: Boolean(sfse || skse),
-          detectedPath: sfse || skse || undefined,
+            `高级脚本 / DLL 类 Mod 依赖 ${bMeta.seName}。安装后点击「启动游戏」将自动优先通过 ${bMeta.loaderExe} 拉起游戏确保全部 Mod 生效。`,
+          installed: Boolean(loaderFound),
+          detectedPath: loaderFound || undefined,
           canAutoInstall: false,
           installLabel: '打开官方下载页',
           targetHint: '游戏根目录 (/)',
-          guideUrl: 'https://www.nexusmods.com/starfield/mods/106',
+          guideUrl: bMeta.seGuideUrl,
         },
       ];
+
+      if (bMeta.needsArchiveIni) {
+        items.unshift({
+          id: 'bethesda-archive',
+          name: `${bMeta.label} 松散文件开关`,
+          subtitle: `${bMeta.iniName} · bInvalidateOlderFiles=1`,
+          description:
+            `${bMeta.label} 加载 Data/ 目录下松散材质、模型与界面 Mod 必须开启此 INI 配置，否则 Mod 不会在游戏内生效。`,
+          installed: Boolean(detectedIni),
+          detectedPath: detectedIni,
+          canAutoInstall: true,
+          installLabel: `一键写入 ${bMeta.iniName}`,
+          targetHint: `Documents/My Games/${bMeta.myGamesFolder}/${bMeta.iniName}`,
+        });
+      }
+
+      return items;
     }
 
     if (game.engine === 're-engine') {
       const refPath = root && fs.existsSync(path.join(root, 'dinput8.dll')) ? 'dinput8.dll' : null;
+      const reSpec = this.getReFrameworkAssetFilter(game);
       return [
         {
           id: 'reframework',
-          name: 'REFramework 核心框架',
+          name: `REFramework 核心框架 (${reSpec.tag})`,
           subtitle: 'dinput8.dll · Lua 与松散文件加载器',
-          description: '卡普空 RE 引擎必备框架，解锁松散文件加载与脚本扩展。',
+          description: `卡普空 RE 引擎必备框架，自动匹配 ${reSpec.tag} 专属版本并解锁松散文件加载与脚本扩展。`,
           installed: Boolean(refPath) || hasModNamed(/reframework/i),
           detectedPath: refPath || undefined,
           canAutoInstall: true,
-          installLabel: '一键拉取 GitHub 最新版',
+          installLabel: `一键拉取 ${reSpec.tag} 最新版`,
           targetHint: '游戏根目录 (/)',
           guideUrl: 'https://github.com/praydog/REFramework/releases',
         },
@@ -875,31 +1017,217 @@ export class ModEngine {
     }
 
     const targetDir = root && game.modSubdir ? path.join(root, game.modSubdir) : root;
-    return [
-      {
-        id: 'universal-dir',
-        name: '目标 Mod 目录检查',
-        subtitle: game.modSubdir || '游戏根目录',
-        description: '确保目标目录存在且具备写入权限，单 Mod 可在详情面板单独指定不同子目录。',
-        installed: Boolean(targetDir && fs.existsSync(targetDir)),
-        detectedPath: targetDir && fs.existsSync(targetDir) ? game.modSubdir || '/' : undefined,
-        canAutoInstall: true,
-        installLabel: '创建目标目录',
-        targetHint: game.modSubdir || '/',
-      },
-    ];
+    const universalDirItem: FrameworkStatusItem = {
+      id: 'universal-dir',
+      name: '目标 Mod 目录检查',
+      subtitle: game.modSubdir || '游戏根目录',
+      description: '确保目标目录存在且具备写入权限，单 Mod 可在详情面板单独指定不同子目录。',
+      installed: Boolean(targetDir && fs.existsSync(targetDir)),
+      detectedPath: targetDir && fs.existsSync(targetDir) ? game.modSubdir || '/' : undefined,
+      canAutoInstall: true,
+      installLabel: '创建目标目录',
+      targetHint: game.modSubdir || '/',
+    };
+
+    if (/413150|stardew/.test(gameSig)) {
+      const smapiExe =
+        root && fs.existsSync(path.join(root, 'StardewModdingAPI.exe'))
+          ? 'StardewModdingAPI.exe'
+          : null;
+      return [
+        {
+          id: 'smapi',
+          name: 'SMAPI 星露谷核心加载器',
+          subtitle: 'StardewModdingAPI.exe · 星露谷模组运行前置',
+          description:
+            '星露谷所有 SMAPI 模组都必须安装 SMAPI 并通过它启动游戏才会生效。支持免登录直接从 GitHub 拉取官方最新版。',
+          installed: Boolean(smapiExe),
+          detectedPath: smapiExe || undefined,
+          canAutoInstall: true,
+          installLabel: '免登录拉取 SMAPI (GitHub)',
+          targetHint: '官方安装向导 (install on Windows.bat)',
+          guideUrl: 'https://github.com/Pathoschild/SMAPI/releases',
+        },
+        universalDirItem,
+      ];
+    }
+
+    if (/1091500|cyberpunk/.test(gameSig)) {
+      const cetFound = root && fs.existsSync(path.join(root, 'bin', 'x64', 'plugins', 'cyber_engine_tweaks.asi'))
+        ? 'bin/x64/plugins/cyber_engine_tweaks.asi'
+        : null;
+      const red4extFound = root && fs.existsSync(path.join(root, 'red4ext', 'RED4ext.dll'))
+        ? 'red4ext/RED4ext.dll'
+        : null;
+      return [
+        {
+          id: 'cet',
+          name: 'Cyber Engine Tweaks (CET)',
+          subtitle: '赛博朋克 2077 核心脚本与控制台框架',
+          description: '绝大多数 2077 功能型与 Lua Mod 的必备前置。支持免登录从 GitHub 一键下载并部署至游戏根目录。',
+          installed: Boolean(cetFound) || hasModNamed(/cyber\s*engine\s*tweaks|\bcet\b/i),
+          detectedPath: cetFound || undefined,
+          canAutoInstall: true,
+          installLabel: '免登录拉取 CET (GitHub)',
+          targetHint: '游戏根目录 (/)',
+          guideUrl: 'https://github.com/maximegmd/CyberEngineTweaks/releases',
+        },
+        {
+          id: 'red4ext',
+          name: 'RED4ext 扩展加载器',
+          subtitle: 'ArchiveXL / TweakXL 等插件底层前置',
+          description: '支持 2077 原生 DLL 插件生态的核心框架。支持免登录从 GitHub 一键下载部署。',
+          installed: Boolean(red4extFound) || hasModNamed(/red4ext/i),
+          detectedPath: red4extFound || undefined,
+          canAutoInstall: true,
+          installLabel: '免登录拉取 RED4ext (GitHub)',
+          targetHint: '游戏根目录 (/)',
+          guideUrl: 'https://github.com/WopsS/RED4ext/releases',
+        },
+        universalDirItem,
+      ];
+    }
+
+    if (/1245620|elden\s*ring|eldenring/.test(gameSig)) {
+      const me2Found = root
+        ? findFileInTree(root, 'modengine2_launcher.exe', 3) ||
+          findFileInTree(root, 'launchmod_eldenring.bat', 3)
+        : null;
+      return [
+        {
+          id: 'modengine2',
+          name: 'ModEngine 2 加载器',
+          subtitle: '艾尔登法环免封号离线 Mod 启动框架',
+          description: '艾尔登法环加载 Game/mods 下替换与大修 Mod 的标准启动器。安装后点击「启动游戏」将自动通过 ModEngine 2 启动。',
+          installed: Boolean(me2Found) || hasModNamed(/modengine\s*2/i),
+          detectedPath: me2Found || undefined,
+          canAutoInstall: true,
+          installLabel: '免登录拉取 ModEngine 2 (GitHub)',
+          targetHint: '游戏根目录 (/)',
+          guideUrl: 'https://github.com/soulsmods/ModEngine2/releases',
+        },
+        universalDirItem,
+      ];
+    }
+
+    if (/1086940|baldur|bg3/.test(gameSig)) {
+      const bg3seFound = root && fs.existsSync(path.join(root, 'bin', 'DWrite.dll'))
+        ? 'bin/DWrite.dll'
+        : null;
+      return [
+        {
+          id: 'bg3se',
+          name: "Baldur's Gate 3 Script Extender",
+          subtitle: 'bin/DWrite.dll · 博德之门 3 脚本扩展前置',
+          description: '博德之门 3 进阶脚本、职业与功能类 Mod 的核心前置。支持免登录从 GitHub 一键拉取部署至 bin/。',
+          installed: Boolean(bg3seFound) || hasModNamed(/script\s*extender|bg3se/i),
+          detectedPath: bg3seFound || undefined,
+          canAutoInstall: true,
+          installLabel: '免登录拉取 BG3SE (GitHub)',
+          targetHint: 'bin/',
+          guideUrl: 'https://github.com/Norbyte/bg3se/releases',
+        },
+        universalDirItem,
+      ];
+    }
+
+    if (/582010|monsterhunterworld|monster\s*hunter.*world/.test(gameSig)) {
+      const loaderFound =
+        root && (fs.existsSync(path.join(root, 'loader.dll')) || fs.existsSync(path.join(root, 'dinput8.dll')))
+          ? fs.existsSync(path.join(root, 'loader.dll'))
+            ? 'loader.dll'
+            : 'dinput8.dll'
+          : null;
+      return [
+        {
+          id: 'mhw-stracker',
+          name: "Stracker's Loader 核心前置",
+          subtitle: '怪物猎人：世界 nativePC 与插件加载器',
+          description: '怪物猎人：世界冰原加载复杂任务、技能与插件 Mod 的必备前置。',
+          installed: Boolean(loaderFound) || hasModNamed(/stracker/i),
+          detectedPath: loaderFound || undefined,
+          canAutoInstall: false,
+          installLabel: '打开 Nexus 下载页',
+          targetHint: '游戏根目录 (/)',
+          guideUrl: 'https://www.nexusmods.com/monsterhunterworld/mods/1982',
+        },
+        universalDirItem,
+      ];
+    }
+
+    if (/2379780|balatro/.test(gameSig)) {
+      const lovelyFound = root && fs.existsSync(path.join(root, 'version.dll')) ? 'version.dll' : null;
+      return [
+        {
+          id: 'lovely',
+          name: 'Lovely Injector (Balatro)',
+          subtitle: 'version.dll · Steamodded 底层注入框架',
+          description: 'Balatro 加载 Steamodded 及绝大多数 Mod 的必备注入器，支持从 GitHub 免登录一键安装。',
+          installed: Boolean(lovelyFound) || hasModNamed(/lovely/i),
+          detectedPath: lovelyFound || undefined,
+          canAutoInstall: true,
+          installLabel: '免登录拉取 Lovely (GitHub)',
+          targetHint: '游戏根目录 (/)',
+          guideUrl: 'https://github.com/ethangreen-dev/lovely-injector/releases',
+        },
+        universalDirItem,
+      ];
+    }
+
+    return [universalDirItem];
+  }
+
+  private async installGitHubFrameworkZip(
+    gameId: string,
+    opts: {
+      id: string;
+      repo: string;
+      assetFilter?: RegExp;
+      name: string;
+      author: string;
+      summary: string;
+      forceTargetSubdir: string;
+    }
+  ): Promise<{ message: string }> {
+    const rel = await this.online.fetchLatestGitHubReleaseZip(opts.repo, opts.assetFilter);
+    const synthetic: OnlineModItem = {
+      id: `framework_${opts.id}`,
+      source: 'custom-url',
+      name: `${opts.name} ${rel.version}`,
+      fullName: `${opts.author}-${opts.name}`,
+      author: opts.author,
+      summary: opts.summary,
+      description: `来自 GitHub Release (${rel.assetName})`,
+      version: rel.version,
+      downloads: 0,
+      rating: 0,
+      categories: ['核心框架'],
+      packageUrl: rel.htmlUrl,
+      downloadUrl: rel.downloadUrl,
+      updatedAt: new Date().toISOString(),
+      dependencies: [],
+    };
+    await this.installOnlineMod(gameId, synthetic, {
+      installDependencies: false,
+      forceTargetSubdir: opts.forceTargetSubdir,
+      isFramework: true,
+    });
+    return {
+      message: `已从 GitHub 一键安装 ${opts.name} v${rel.version}${opts.forceTargetSubdir ? ` 至 ${opts.forceTargetSubdir}` : ' 至游戏根目录'}`,
+    };
   }
 
   async installFramework(gameId: string, frameworkId: string): Promise<{ message: string }> {
     const game = this.getGameOrThrow(gameId);
 
     if (frameworkId === 'bepinex') {
-      const isValheim = game.thunderstoreCommunity?.toLowerCase() === 'valheim';
-      const owner = isValheim ? 'denikson' : 'BepInEx';
-      const pkgName = isValheim ? 'BepInExPack_Valheim' : 'BepInExPack';
-      const pkg = await this.online.fetchThunderstoreSinglePackage(owner, pkgName);
+      const spec = this.getBepInExPackageSpec(game);
+      let pkg = await this.online.fetchThunderstoreSinglePackage(spec.owner, spec.pkgName);
+      if (!pkg?.downloadUrl && (spec.owner !== 'BepInEx' || spec.pkgName !== 'BepInExPack')) {
+        pkg = await this.online.fetchThunderstoreSinglePackage('BepInEx', 'BepInExPack');
+      }
       if (!pkg || !pkg.downloadUrl) {
-        throw new Error(`无法从 Thunderstore 获取 ${owner}-${pkgName}，请检查网络连接。`);
+        throw new Error(`无法从 Thunderstore 获取 ${spec.owner}-${spec.pkgName}，请检查网络连接。`);
       }
 
       const installed = await this.installOnlineMod(gameId, pkg, {
@@ -913,61 +1241,142 @@ export class ModEngine {
     }
 
     if (frameworkId === 'ue4ss') {
-      const rel = await this.online.fetchLatestGitHubReleaseZip('UE4SS-RE/RE-UE4SS', /UE4SS_v/i);
       const binSubdir =
         (game.installPath && findSubdirMatching(game.installPath, 'binaries/win64', 4)) ||
         'Binaries/Win64';
-
-      const synthetic: OnlineModItem = {
-        id: 'framework_ue4ss',
-        source: 'custom-url',
+      return this.installGitHubFrameworkZip(gameId, {
+        id: 'ue4ss',
+        repo: 'UE4SS-RE/RE-UE4SS',
+        assetFilter: /UE4SS_v/i,
         name: 'RE-UE4SS Framework',
-        fullName: 'UE4SS-RE-UE4SS',
         author: 'UE4SS-RE',
         summary: 'Unreal Engine 4/5 蓝图与 Lua 脚本注入框架',
-        description: `来自 GitHub Release (${rel.assetName})`,
-        version: rel.version,
-        downloads: 0,
-        rating: 0,
-        categories: ['核心框架'],
-        packageUrl: rel.htmlUrl,
-        downloadUrl: rel.downloadUrl,
-        updatedAt: new Date().toISOString(),
-        dependencies: [],
-      };
-      await this.installOnlineMod(gameId, synthetic, {
-        installDependencies: false,
         forceTargetSubdir: binSubdir,
-        isFramework: true,
       });
-      return { message: `已从 GitHub 一键安装 UE4SS v${rel.version} 至 ${binSubdir}` };
     }
 
     if (frameworkId === 'reframework') {
-      const rel = await this.online.fetchLatestGitHubReleaseZip('praydog/REFramework');
-      const synthetic: OnlineModItem = {
-        id: 'framework_reframework',
-        source: 'custom-url',
-        name: 'REFramework',
-        fullName: 'praydog-REFramework',
+      const reSpec = this.getReFrameworkAssetFilter(game);
+      return this.installGitHubFrameworkZip(gameId, {
+        id: 'reframework',
+        repo: 'praydog/REFramework',
+        assetFilter: reSpec.filter,
+        name: `REFramework (${reSpec.tag})`,
         author: 'praydog',
-        summary: 'RE 引擎核心 Mod 框架',
-        description: `来自 GitHub Release (${rel.assetName})`,
-        version: rel.version,
-        downloads: 0,
-        rating: 0,
-        categories: ['核心框架'],
-        packageUrl: rel.htmlUrl,
-        downloadUrl: rel.downloadUrl,
-        updatedAt: new Date().toISOString(),
-        dependencies: [],
-      };
-      await this.installOnlineMod(gameId, synthetic, {
-        installDependencies: false,
+        summary: `RE 引擎核心 Mod 框架 (${reSpec.tag})`,
         forceTargetSubdir: '',
-        isFramework: true,
       });
-      return { message: `已安装 REFramework v${rel.version} 至游戏根目录` };
+    }
+
+    if (frameworkId === 'smapi') {
+      const res = await this.installGitHubFrameworkZip(gameId, {
+        id: 'smapi',
+        repo: 'Pathoschild/SMAPI',
+        assetFilter: /^SMAPI-[\d.]+-installer\.zip$/i,
+        name: 'SMAPI',
+        author: 'Pathoschild',
+        summary: '星露谷物语官方 SMAPI Mod 加载器（GitHub 直连免登录）',
+        forceTargetSubdir: '',
+      });
+      return {
+        message: `${res.message}（若弹出官方安装向导，请点击运行完成安装）`,
+      };
+    }
+
+    if (frameworkId === 'cet') {
+      return this.installGitHubFrameworkZip(gameId, {
+        id: 'cet',
+        repo: 'maximegmd/CyberEngineTweaks',
+        assetFilter: /cet_.*\.zip$/i,
+        name: 'Cyber Engine Tweaks',
+        author: 'maximegmd',
+        summary: '赛博朋克 2077 核心脚本与控制台框架',
+        forceTargetSubdir: '',
+      });
+    }
+
+    if (frameworkId === 'red4ext') {
+      return this.installGitHubFrameworkZip(gameId, {
+        id: 'red4ext',
+        repo: 'WopsS/RED4ext',
+        assetFilter: /red4ext_.*\.zip$/i,
+        name: 'RED4ext',
+        author: 'WopsS',
+        summary: '赛博朋克 2077 原生插件扩展框架',
+        forceTargetSubdir: '',
+      });
+    }
+
+    if (frameworkId === 'archivexl') {
+      return this.installGitHubFrameworkZip(gameId, {
+        id: 'archivexl',
+        repo: 'psiberx/cp2077-archive-xl',
+        assetFilter: /ArchiveXL.*\.zip$/i,
+        name: 'ArchiveXL',
+        author: 'psiberx',
+        summary: '赛博朋克 2077 动态资源扩展库',
+        forceTargetSubdir: '',
+      });
+    }
+
+    if (frameworkId === 'tweakxl') {
+      return this.installGitHubFrameworkZip(gameId, {
+        id: 'tweakxl',
+        repo: 'psiberx/cp2077-tweak-xl',
+        assetFilter: /TweakXL.*\.zip$/i,
+        name: 'TweakXL',
+        author: 'psiberx',
+        summary: '赛博朋克 2077 TweakDB 扩展库',
+        forceTargetSubdir: '',
+      });
+    }
+
+    if (frameworkId === 'redscript') {
+      return this.installGitHubFrameworkZip(gameId, {
+        id: 'redscript',
+        repo: 'jac3km4/redscript',
+        assetFilter: /redscript.*\.zip$/i,
+        name: 'redscript',
+        author: 'jac3km4',
+        summary: '赛博朋克 2077 脚本编译器框架',
+        forceTargetSubdir: '',
+      });
+    }
+
+    if (frameworkId === 'modengine2') {
+      return this.installGitHubFrameworkZip(gameId, {
+        id: 'modengine2',
+        repo: 'soulsmods/ModEngine2',
+        assetFilter: /ModEngine-.*\.zip$/i,
+        name: 'ModEngine 2',
+        author: 'soulsmods',
+        summary: '艾尔登法环 / 魂系 Mod 加载器',
+        forceTargetSubdir: '',
+      });
+    }
+
+    if (frameworkId === 'bg3se') {
+      return this.installGitHubFrameworkZip(gameId, {
+        id: 'bg3se',
+        repo: 'Norbyte/bg3se',
+        assetFilter: /BG3SE-Updater.*\.zip$/i,
+        name: 'BG3 Script Extender',
+        author: 'Norbyte',
+        summary: '博德之门 3 脚本扩展框架',
+        forceTargetSubdir: 'bin',
+      });
+    }
+
+    if (frameworkId === 'lovely') {
+      return this.installGitHubFrameworkZip(gameId, {
+        id: 'lovely',
+        repo: 'ethangreen-dev/lovely-injector',
+        assetFilter: /windows-msvc\.zip$/i,
+        name: 'Lovely Injector',
+        author: 'ethangreen-dev',
+        summary: 'Balatro 核心注入器框架',
+        forceTargetSubdir: '',
+      });
     }
 
     if (!game.installPath || !fs.existsSync(game.installPath)) {
@@ -985,22 +1394,566 @@ export class ModEngine {
     }
 
     if (frameworkId === 'bethesda-archive') {
-      const iniPath = path.join(game.installPath, 'StarfieldCustom.ini');
-      const block = `\n[Archive]\nbInvalidateOlderFiles=1\nsResourceDataDirsFinal=\n`;
-      if (fs.existsSync(iniPath)) {
-        const cur = fs.readFileSync(iniPath, 'utf-8');
-        if (!cur.includes('bInvalidateOlderFiles=1')) {
-          fs.writeFileSync(iniPath, cur + block, 'utf-8');
-        }
-      } else {
-        fs.writeFileSync(iniPath, block.trimStart(), 'utf-8');
+      const bMeta = this.getBethesdaGameMeta(game);
+      const myGamesDir = path.join(os.homedir(), 'Documents', 'My Games', bMeta.myGamesFolder);
+      const targets: string[] = [];
+      if (fs.existsSync(path.join(os.homedir(), 'Documents'))) {
+        fs.mkdirSync(myGamesDir, { recursive: true });
+        targets.push(path.join(myGamesDir, bMeta.iniName));
       }
-      this.addLog('success', '已写入 Archive Invalidation 松散文件配置', iniPath);
+      // Starfield also respects StarfieldCustom.ini in install dir; fallback if Documents missing
+      if (bMeta.label === 'Starfield' || targets.length === 0) {
+        targets.push(path.join(game.installPath, bMeta.iniName));
+      }
+
+      const block = `\n[Archive]\nbInvalidateOlderFiles=1\nsResourceDataDirsFinal=\n`;
+      for (const iniPath of targets) {
+        if (fs.existsSync(iniPath)) {
+          const cur = fs.readFileSync(iniPath, 'utf-8');
+          if (!/bInvalidateOlderFiles\s*=\s*1/i.test(cur)) {
+            fs.writeFileSync(iniPath, cur + block, 'utf-8');
+          }
+        } else {
+          fs.writeFileSync(iniPath, block.trimStart(), 'utf-8');
+        }
+      }
+      this.addLog('success', `已写入 ${bMeta.label} 松散文件配置`, targets[0]);
       this.emitState();
-      return { message: '已成功写入 StarfieldCustom.ini（bInvalidateOlderFiles=1）' };
+      return { message: `已成功写入 ${bMeta.iniName}（bInvalidateOlderFiles=1）至 ${targets[0]}` };
     }
 
     throw new Error(`暂不支持自动安装框架类型：${frameworkId}`);
+  }
+
+  // ==================== Nexus Prerequisites Detection & Co-Install ====================
+
+  private normalizeModMatchTokens(raw: string): string[] {
+    const cleaned = (raw || '')
+      .replace(/\[[^\]]*\]/g, ' ')
+      .trim();
+    const stem = cleaned.replace(/\([^)]*\)/g, ' ').trim();
+    const tokens = new Set<string>();
+    for (const part of [cleaned, stem]) {
+      const compact = part.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, '');
+      if (compact.length >= 4) tokens.add(compact);
+    }
+    return Array.from(tokens);
+  }
+
+  private scanOnDiskInstalledMods(game: GameConfig): {
+    nexusIds: Map<number, string>;
+    tokens: Map<string, string>;
+  } {
+    const nexusIds = new Map<number, string>();
+    const tokens = new Map<string, string>();
+    const root = game.installPath;
+    if (!root || !fs.existsSync(root)) return { nexusIds, tokens };
+
+    const candidateDirs = new Set<string>();
+    const addIfExists = (rel: string) => {
+      if (!rel) return;
+      const p = path.join(root, rel);
+      if (fs.existsSync(p)) candidateDirs.add(p);
+    };
+
+    if (game.modSubdir) addIfExists(game.modSubdir);
+    for (const common of [
+      'Mods',
+      'mods',
+      'BepInEx/plugins',
+      'BepInEx/patchers',
+      'archive/pc/mod',
+      'r6/scripts',
+      'r6/tweaks',
+      'red4ext/plugins',
+      'bin/x64/plugins/cyber_engine_tweaks/mods',
+      'Data',
+      'Data/SKSE/Plugins',
+      'Data/F4SE/Plugins',
+      'Data/SFSE/Plugins',
+      'Data/NVSE/Plugins',
+      'reframework/autorun',
+      'reframework/plugins',
+      'Modules',
+      'nativePC',
+      'lml',
+      'Game/mods',
+    ]) {
+      addIfExists(common);
+    }
+
+    // Unreal games: also inspect <Project>/Binaries/Win64/Mods and ~mods
+    if (game.engine === 'unreal') {
+      const bin64 = findSubdirMatching(root, 'binaries/win64', 4);
+      if (bin64) addIfExists(`${bin64}/Mods`);
+      const tildeMods = findSubdirMatching(root, '~mods', 5);
+      if (tildeMods) addIfExists(tildeMods);
+    }
+
+    const registerTokens = (rawName: string, relLabel: string) => {
+      for (const tk of this.normalizeModMatchTokens(rawName)) {
+        if (!tokens.has(tk)) tokens.set(tk, relLabel);
+      }
+    };
+
+    const inspectFolder = (dirPath: string, depth: number) => {
+      if (depth > 2 || !fs.existsSync(dirPath)) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dirPath, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.name.startsWith('.')) continue;
+        const full = path.join(dirPath, entry.name);
+        const relLabel = path.relative(root, full).replace(/\\/g, '/');
+
+        if (!entry.isDirectory()) {
+          // Match loose plugin/mod files across Bethesda (.esp/.esm/.esl/.dll), Unreal (.pak), Cyberpunk (.archive/.reds/.asi), Unity (.dll)
+          if (/\.(esp|esm|esl|dll|pak|archive|reds|asi|lua)$/i.test(entry.name)) {
+            const stem = path.basename(entry.name, path.extname(entry.name));
+            registerTokens(stem, relLabel);
+          }
+          continue;
+        }
+
+        registerTokens(entry.name, relLabel);
+
+        // 1. SMAPI / Thunderstore manifest.json
+        const manifestPath = path.join(full, 'manifest.json');
+        if (fs.existsSync(manifestPath)) {
+          try {
+            const raw = fs.readFileSync(manifestPath, 'utf-8');
+            const nameMatch = raw.match(/"Name"\s*:\s*"([^"]+)"/i);
+            if (nameMatch?.[1]) registerTokens(nameMatch[1], relLabel);
+            for (const m of raw.matchAll(/Nexus\s*:\s*(\d+)/gi)) {
+              const idNum = Number(m[1]);
+              if (Number.isFinite(idNum) && idNum > 0 && !nexusIds.has(idNum)) {
+                nexusIds.set(idNum, relLabel);
+              }
+            }
+          } catch {
+            // ignore unreadable manifest
+          }
+          continue;
+        }
+
+        // 2. Bannerlord SubModule.xml
+        const subModulePath = path.join(full, 'SubModule.xml');
+        if (fs.existsSync(subModulePath)) {
+          try {
+            const xml = fs.readFileSync(subModulePath, 'utf-8');
+            const idMatch = xml.match(/<Id\s+value="([^"]+)"/i);
+            const nameMatch = xml.match(/<Name\s+value="([^"]+)"/i);
+            if (idMatch?.[1]) registerTokens(idMatch[1], relLabel);
+            if (nameMatch?.[1]) registerTokens(nameMatch[1], relLabel);
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+
+        // 3. RimWorld About/About.xml
+        const aboutXmlPath = path.join(full, 'About', 'About.xml');
+        if (fs.existsSync(aboutXmlPath)) {
+          try {
+            const xml = fs.readFileSync(aboutXmlPath, 'utf-8');
+            const nameMatch = xml.match(/<name>([^<]+)<\/name>/i);
+            const pkgMatch = xml.match(/<packageId>([^<]+)<\/packageId>/i);
+            if (nameMatch?.[1]) registerTokens(nameMatch[1], relLabel);
+            if (pkgMatch?.[1]) registerTokens(pkgMatch[1], relLabel);
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+
+        if (depth < 2) {
+          inspectFolder(full, depth + 1);
+        }
+      }
+    };
+
+    for (const dir of candidateDirs) {
+      inspectFolder(dir, 1);
+    }
+
+    return { nexusIds, tokens };
+  }
+
+  checkNexusRequirementsStatus(
+    gameId: string,
+    requirements: NexusRequirementItem[]
+  ): NexusRequirementStatus[] {
+    const game = this.getGameOrThrow(gameId);
+    const root = game.installPath && fs.existsSync(game.installPath) ? game.installPath : '';
+    const managedMods = this.state.modsByGame[gameId] ?? [];
+    const diskScan = this.scanOnDiskInstalledMods(game);
+
+    const managedByNexusId = new Map<number, InstalledMod>();
+    const managedByToken = new Map<string, InstalledMod>();
+    for (const m of managedMods) {
+      if (m.nexusModId) managedByNexusId.set(m.nexusModId, m);
+      for (const tk of [
+        ...this.normalizeModMatchTokens(m.name),
+        ...this.normalizeModMatchTokens(m.fullName || ''),
+      ]) {
+        if (!managedByToken.has(tk)) managedByToken.set(tk, m);
+      }
+    }
+
+    const frameworkChecks: Array<{
+      test: RegExp;
+      modId?: number;
+      domain?: string;
+      relPaths: string[];
+      treeFile?: string;
+      dirPattern?: { relDir: string; fileRegex: RegExp };
+    }> = [
+      {
+        test: /\bsmapi\b|stardew\s*modding\s*api/i,
+        modId: 2400,
+        domain: 'stardewvalley',
+        relPaths: ['StardewModdingAPI.exe'],
+      },
+      {
+        test: /\bskse\b|skyrim\s*script\s*extender/i,
+        relPaths: ['skse64_loader.exe', 'skse_loader.exe', 'sksevr_loader.exe'],
+      },
+      {
+        test: /\bf4se\b|fallout\s*4\s*script\s*extender/i,
+        relPaths: ['f4se_loader.exe'],
+      },
+      {
+        test: /\bsfse\b|starfield\s*script\s*extender/i,
+        relPaths: ['sfse_loader.exe'],
+      },
+      {
+        test: /\bx?nvse\b|new\s*vegas\s*script\s*extender/i,
+        relPaths: ['nvse_loader.exe'],
+      },
+      {
+        test: /\bfose\b|fallout\s*script\s*extender/i,
+        relPaths: ['fose_loader.exe'],
+      },
+      {
+        test: /\bx?obse\b|oblivion\s*script\s*extender/i,
+        relPaths: ['obse_loader.exe'],
+      },
+      {
+        test: /address\s*library\s*for\s*skse/i,
+        relPaths: [],
+        dirPattern: { relDir: 'Data/SKSE/Plugins', fileRegex: /^versionlib-.*\.bin$/i },
+      },
+      {
+        test: /address\s*library\s*for\s*f4se/i,
+        relPaths: [],
+        dirPattern: { relDir: 'Data/F4SE/Plugins', fileRegex: /^version-.*\.bin$/i },
+      },
+      {
+        test: /address\s*library\s*for\s*sfse/i,
+        relPaths: [],
+        dirPattern: { relDir: 'Data/SFSE/Plugins', fileRegex: /^versionlib-.*\.bin$/i },
+      },
+      {
+        test: /cyber\s*engine\s*tweaks|\bcet\b/i,
+        modId: 107,
+        domain: 'cyberpunk2077',
+        relPaths: ['bin/x64/plugins/cyber_engine_tweaks.asi'],
+      },
+      {
+        test: /\bred4ext\b/i,
+        modId: 2380,
+        domain: 'cyberpunk2077',
+        relPaths: ['red4ext/RED4ext.dll'],
+      },
+      {
+        test: /\barchivexl\b/i,
+        modId: 4198,
+        domain: 'cyberpunk2077',
+        relPaths: ['red4ext/plugins/ArchiveXL/ArchiveXL.dll'],
+      },
+      {
+        test: /\btweakxl\b/i,
+        modId: 4197,
+        domain: 'cyberpunk2077',
+        relPaths: ['red4ext/plugins/TweakXL/TweakXL.dll'],
+      },
+      {
+        test: /\bredscript\b/i,
+        modId: 1511,
+        domain: 'cyberpunk2077',
+        relPaths: ['engine/tools/scc.exe'],
+      },
+      {
+        test: /\bue4ss\b|re-ue4ss/i,
+        relPaths: [],
+        treeFile: 'ue4ss.dll',
+      },
+      {
+        test: /\breframework\b/i,
+        relPaths: ['dinput8.dll'],
+      },
+      {
+        test: /\bbepinex\b/i,
+        relPaths: ['winhttp.dll'],
+        treeFile: 'bepinex.core.dll',
+      },
+      {
+        test: /mod\s*engine\s*2|modengine2/i,
+        relPaths: ['modengine2_launcher.exe', 'launchmod_eldenring.bat'],
+        treeFile: 'modengine2_launcher.exe',
+      },
+      {
+        test: /bg3\s*script\s*extender|norbyte.*script\s*extender/i,
+        relPaths: ['bin/DWrite.dll'],
+      },
+      {
+        test: /stracker'?s?\s*loader/i,
+        relPaths: ['loader.dll', 'dinput8.dll'],
+      },
+      {
+        test: /\blovely\b/i,
+        relPaths: ['version.dll'],
+      },
+    ];
+
+    return (requirements || []).map((req) => {
+      // 1. Check installed core Mod Loaders / Frameworks on disk (all games)
+      if (root) {
+        for (const fw of frameworkChecks) {
+          const matchesId = Boolean(
+            fw.modId && req.modId === fw.modId && (!fw.domain || req.domain === fw.domain)
+          );
+          if (matchesId || fw.test.test(req.modName)) {
+            for (const rel of fw.relPaths) {
+              if (fs.existsSync(path.join(root, rel))) {
+                return {
+                  requirement: req,
+                  installed: true,
+                  detectedSource: 'framework',
+                  detectedDetail: rel,
+                };
+              }
+            }
+            if (fw.treeFile) {
+              const found = findFileInTree(root, fw.treeFile, 4);
+              if (found) {
+                return {
+                  requirement: req,
+                  installed: true,
+                  detectedSource: 'framework',
+                  detectedDetail: found,
+                };
+              }
+            }
+            if (fw.dirPattern) {
+              const checkDir = path.join(root, fw.dirPattern.relDir);
+              if (fs.existsSync(checkDir)) {
+                try {
+                  const hitFile = fs
+                    .readdirSync(checkDir)
+                    .find((f) => fw.dirPattern!.fileRegex.test(f));
+                  if (hitFile) {
+                    return {
+                      requirement: req,
+                      installed: true,
+                      detectedSource: 'framework',
+                      detectedDetail: `${fw.dirPattern.relDir}/${hitFile}`,
+                    };
+                  }
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Check Star_Modmanager managed mods by exact Nexus Mod ID
+      if (req.modId > 0 && managedByNexusId.has(req.modId)) {
+        const hit = managedByNexusId.get(req.modId)!;
+        return {
+          requirement: req,
+          installed: true,
+          detectedSource: 'managed',
+          detectedDetail: `${hit.name} v${hit.version}`,
+        };
+      }
+
+      // 3. Check existing on-disk mods by exact Nexus Mod ID (from manifest.json UpdateKeys)
+      if (req.modId > 0 && diskScan.nexusIds.has(req.modId)) {
+        return {
+          requirement: req,
+          installed: true,
+          detectedSource: 'disk',
+          detectedDetail: diskScan.nexusIds.get(req.modId),
+        };
+      }
+
+      // 4. Check normalized name match across managed mods & on-disk folders/plugins
+      const reqTokens = this.normalizeModMatchTokens(req.modName);
+      for (const tk of reqTokens) {
+        if (managedByToken.has(tk)) {
+          const hit = managedByToken.get(tk)!;
+          return {
+            requirement: req,
+            installed: true,
+            detectedSource: 'managed',
+            detectedDetail: `${hit.name} v${hit.version}`,
+          };
+        }
+        if (diskScan.tokens.has(tk)) {
+          return {
+            requirement: req,
+            installed: true,
+            detectedSource: 'disk',
+            detectedDetail: diskScan.tokens.get(tk),
+          };
+        }
+      }
+
+      return {
+        requirement: req,
+        installed: false,
+      };
+    });
+  }
+
+  private matchFreeAutoFrameworkId(game: GameConfig, req: NexusRequirementItem): string | null {
+    const domain = (req.domain || game.nexusDomain || '').toLowerCase();
+    const name = req.modName || '';
+    if (domain === 'stardewvalley' && (req.modId === 2400 || /\bsmapi\b/i.test(name))) return 'smapi';
+    if (domain === 'cyberpunk2077') {
+      if (req.modId === 107 || /cyber\s*engine\s*tweaks|\bcet\b/i.test(name)) return 'cet';
+      if (req.modId === 2380 || /\bred4ext\b/i.test(name)) return 'red4ext';
+      if (req.modId === 4198 || /\barchivexl\b/i.test(name)) return 'archivexl';
+      if (req.modId === 4197 || /\btweakxl\b/i.test(name)) return 'tweakxl';
+      if (req.modId === 1511 || /\bredscript\b/i.test(name)) return 'redscript';
+    }
+    if (game.engine === 're-engine' && /\breframework\b/i.test(name)) return 'reframework';
+    if (game.engine === 'unreal' && /\bue4ss\b|re-ue4ss/i.test(name)) return 'ue4ss';
+    if (game.engine === 'bepinex' && /\bbepinex\b/i.test(name)) return 'bepinex';
+    if (domain === 'eldenring' && /mod\s*engine\s*2|modengine2/i.test(name)) return 'modengine2';
+    if (domain === 'baldursgate3' && /script\s*extender|bg3se/i.test(name)) return 'bg3se';
+    if (domain === 'balatro' && /\blovely\b/i.test(name)) return 'lovely';
+    return null;
+  }
+
+  async installNexusRequirements(
+    gameId: string,
+    requirements: NexusRequirementItem[]
+  ): Promise<NexusRequirementsInstallResult> {
+    const game = this.getGameOrThrow(gameId);
+    const statuses = this.checkNexusRequirementsStatus(gameId, requirements);
+    const missing = statuses.filter((s) => !s.installed).map((s) => s.requirement);
+
+    const installedNames: string[] = [];
+    const browserOpenItems: NexusRequirementsInstallResult['browserOpenItems'] = [];
+    const skippedExternal: NexusRequirementItem[] = [];
+    const failedItems: Array<{ modName: string; error: string }> = [];
+
+    const nexusMissing: NexusRequirementItem[] = [];
+    for (const req of missing) {
+      if (req.external || !req.modId || req.modId <= 0) {
+        // Still check if an external requirement matches a free GitHub framework (e.g., BG3SE / ModEngine2 / UE4SS)!
+        const freeFw = this.matchFreeAutoFrameworkId(game, req);
+        if (freeFw) {
+          nexusMissing.push(req);
+        } else {
+          skippedExternal.push(req);
+        }
+      } else {
+        nexusMissing.push(req);
+      }
+    }
+
+    for (const req of nexusMissing.slice(0, 6)) {
+      // Universal free fast-path: pull official open-source frameworks directly from GitHub/Thunderstore!
+      const freeFrameworkId = this.matchFreeAutoFrameworkId(game, req);
+      if (freeFrameworkId) {
+        try {
+          await this.installFramework(gameId, freeFrameworkId);
+          installedNames.push(req.modName);
+          continue;
+        } catch (err) {
+          this.addLog(
+            'warn',
+            `免登录直连拉取 ${req.modName} 失败，转为 Nexus 流程`,
+            err instanceof Error ? err.message : String(err)
+          );
+          if (req.external || !req.modId || req.modId <= 0) {
+            skippedExternal.push(req);
+            continue;
+          }
+        }
+      }
+
+      const domain = req.domain || game.nexusDomain || '';
+      if (!domain) {
+        failedItems.push({ modName: req.modName, error: '缺少 Nexus 游戏域名' });
+        continue;
+      }
+
+      try {
+        const fetched = await this.online.fetchNexusModInfo(
+          domain,
+          req.modId,
+          this.state.settings.nexusApiKey
+        );
+        const depItem: OnlineModItem = fetched ?? {
+          id: `nexus_${domain}_${req.modId}`,
+          source: 'nexus',
+          name: req.modName,
+          fullName: `Nexus-${req.modName}`,
+          author: 'Nexus Creator',
+          summary: req.notes || '前置依赖模组',
+          description: req.notes || '从 Nexus Mods 自动解析的前置依赖模组',
+          version: '1.0.0',
+          downloads: 0,
+          rating: 0,
+          categories: ['前置依赖'],
+          packageUrl: req.url || `https://www.nexusmods.com/${domain}/mods/${req.modId}`,
+          updatedAt: new Date().toISOString(),
+          dependencies: [],
+          nexusModId: req.modId,
+          nexusDomain: domain,
+        };
+
+        await this.installOnlineMod(gameId, depItem, { installDependencies: false });
+        installedNames.push(depItem.name);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('NEXUS_MISSING_API_KEY')) {
+          throw err;
+        }
+        if (msg.includes('NEXUS_FREE_USE_NXM')) {
+          const fidMatch = msg.match(/NEXUS_FREE_USE_NXM\[fileId=(\d+)\]/);
+          const resolvedFileId = fidMatch ? Number(fidMatch[1]) : undefined;
+          const url = resolvedFileId
+            ? `https://www.nexusmods.com/${domain}/mods/${req.modId}?tab=files&file_id=${resolvedFileId}&nmm=1`
+            : (await this.online.getNexusPrimaryDownloadPageUrl(domain, req.modId, this.state.settings.nexusApiKey)).url;
+          browserOpenItems.push({
+            modId: req.modId,
+            modName: req.modName,
+            domain,
+            url,
+          });
+        } else {
+          failedItems.push({ modName: req.modName, error: msg });
+        }
+      }
+    }
+
+    return {
+      installedCount: installedNames.length,
+      installedNames,
+      browserOpenItems,
+      skippedExternal,
+      failedItems,
+    };
   }
 
   // ==================== Auto-Resolve Missing Dependencies ====================
@@ -1215,6 +2168,7 @@ export class ModEngine {
       downloadUrl: resolved.downloadUrl,
       updatedAt: new Date().toISOString(),
       dependencies: [],
+      nexusRequirements: resolved.nexusRequirements,
       nexusModId: modId,
       nexusDomain: gameDomain,
     };
@@ -1311,17 +2265,67 @@ export class ModEngine {
       'skse',
       'f4se',
       'sfse',
+      'obse',
+      'nvse',
+      'fose',
+      'archive',
+      'r6',
+      'red4ext',
+      'bin',
+      'engine',
+      'nativepc',
+      'modules',
+      'lml',
+      'dlc',
+      'game',
+      'about',
+      'meshes',
+      'textures',
+      'scripts',
+      'interface',
+      'sound',
+      'music',
     ]);
+    // For Unreal games (e.g., b1/Content/Paks/~mods, Pal/Content/Paks/~mods, Phoenix/Content/Paks/~mods),
+    // also prevent unwrapping the game's Unreal project root folder (b1, Pal, Phoenix, ReadyOrNot, FSD)!
+    const unrealProjectPrefix =
+      game.engine === 'unreal' && game.modSubdir
+        ? (() => {
+            const firstSeg = cleanSubdir(game.modSubdir).split('/')[0] || '';
+            return firstSeg && firstSeg.toLowerCase() !== 'content' ? firstSeg : '';
+          })()
+        : '';
+    if (unrealProjectPrefix) {
+      engineRoots.add(unrealProjectPrefix.toLowerCase());
+    }
+    const modSubdirTopSeg = cleanSubdir(game.modSubdir || '').split('/')[0]?.toLowerCase() || '';
+    if (modSubdirTopSeg) {
+      engineRoots.add(modSubdirTopSeg);
+    }
+
     let workDir = rawDir;
     let unwrappedFolderName = modSafeName;
     for (let depth = 0; depth < 3; depth++) {
       const entries = fs.readdirSync(workDir, { withFileTypes: true }).filter((e) => e.name !== '__MACOSX');
       if (entries.length === 1 && entries[0].isDirectory()) {
-        if (engineRoots.has(entries[0].name.toLowerCase())) {
+        const singleName = entries[0].name;
+        const singleLower = singleName.toLowerCase();
+        if (engineRoots.has(singleLower)) {
           break;
         }
-        unwrappedFolderName = entries[0].name;
-        workDir = path.join(workDir, entries[0].name);
+        // Keep Witcher 3 modXXX/content, Bannerlord <Mod>/SubModule.xml, and RimWorld <Mod>/About/About.xml intact!
+        const singlePath = path.join(workDir, singleName);
+        if (
+          fs.existsSync(path.join(singlePath, 'SubModule.xml')) ||
+          fs.existsSync(path.join(singlePath, 'About', 'About.xml')) ||
+          (/^mod[a-z0-9_-]+$/i.test(singleName) && fs.existsSync(path.join(singlePath, 'content')))
+        ) {
+          unwrappedFolderName = singleName;
+          workDir = singlePath;
+          break;
+        }
+        unwrappedFolderName = singleName;
+        workDir = singlePath;
       } else {
         break;
       }
@@ -1527,14 +2531,18 @@ export class ModEngine {
     } else if (game.engine === 'unreal') {
       const detectedBin64 =
         (game.installPath && findSubdirMatching(game.installPath, 'binaries/win64', 4)) ||
-        'Binaries/Win64';
+        (unrealProjectPrefix ? `${unrealProjectPrefix}/Binaries/Win64` : 'Binaries/Win64');
       const hasUe4ssCore = allRelFiles.some((f) =>
         /(^|\/)(ue4ss-settings\.ini|dwmapi\.dll|ue4ss\.dll|xinput1_3\.dll)$/i.test(f)
       );
       const hasUe4ssLua = allRelFiles.some((f) => /(^|\/)scripts\/main\.lua$/i.test(f));
       const hasPak = allRelFiles.some((f) => /\.(pak|ucas|utoc)$/i.test(f));
 
-      if (hasUe4ssCore && !topLower.has('binaries')) {
+      if (unrealProjectPrefix && topLower.has(unrealProjectPrefix.toLowerCase())) {
+        copyDirRecursive(workDir, finalDir);
+        autoBaseSubdir = '';
+        autoRouteNote = `自动识别完整虚幻工程目录 (${unrealProjectPrefix}/) → /游戏根目录`;
+      } else if (hasUe4ssCore && !topLower.has('binaries')) {
         const target = path.join(finalDir, detectedBin64);
         copyDirRecursive(workDir, target);
         autoBaseSubdir = detectedBin64;
@@ -1555,9 +2563,13 @@ export class ModEngine {
         }
         autoRouteNote = `自动识别虚幻 Pak 资源 → /${modSubdir || '游戏根目录'}`;
       } else if (topLower.has('content') || topLower.has('binaries')) {
-        copyDirRecursive(workDir, finalDir);
-        autoBaseSubdir = '';
-        autoRouteNote = '自动识别完整虚幻目录结构 → /游戏根目录';
+        // Place Content/ or Binaries/ inside the Unreal project subfolder (e.g. b1/, Pal/, Phoenix/) if one exists!
+        const target = unrealProjectPrefix ? path.join(finalDir, unrealProjectPrefix) : finalDir;
+        copyDirRecursive(workDir, target);
+        autoBaseSubdir = unrealProjectPrefix || '';
+        autoRouteNote = unrealProjectPrefix
+          ? `自动识别虚幻 Content/Binaries 结构 → /${unrealProjectPrefix}`
+          : '自动识别完整虚幻目录结构 → /游戏根目录';
       } else {
         const target = modSubdir ? path.join(finalDir, modSubdir) : finalDir;
         copyDirRecursive(workDir, target);
@@ -1570,8 +2582,22 @@ export class ModEngine {
       } else {
         const target = modSubdir ? path.join(finalDir, modSubdir) : finalDir;
         copyDirRecursive(workDir, target);
-        if (topLower.has('skse') || topLower.has('f4se') || topLower.has('sfse')) {
+        if (
+          topLower.has('skse') ||
+          topLower.has('f4se') ||
+          topLower.has('sfse') ||
+          topLower.has('nvse') ||
+          topLower.has('obse')
+        ) {
           autoRouteNote = `自动识别脚本扩展插件 → /${modSubdir || 'Data'}`;
+        } else if (
+          allRelFiles.some((f) => /\.(esp|esm|esl)$/i.test(f)) ||
+          topLower.has('meshes') ||
+          topLower.has('textures') ||
+          topLower.has('scripts') ||
+          topLower.has('interface')
+        ) {
+          autoRouteNote = `自动识别 Bethesda Data 资源/插件 → /${modSubdir || 'Data'}`;
         }
       }
     } else if (game.engine === 're-engine') {
@@ -1595,9 +2621,70 @@ export class ModEngine {
         copyDirRecursive(workDir, target);
       }
     } else {
-      if (topLower.has('mods') && modSubdir.toLowerCase() === 'mods') {
+      // Universal games smart auto-routing (Cyberpunk 2077, Elden Ring, Witcher 3, RimWorld, Bannerlord, MHW, RDR2, etc.)
+      const gameSig = `${game.steamAppId || ''} ${game.nexusDomain || ''} ${game.name}`.toLowerCase();
+      const isCyberpunk = /1091500|cyberpunk/.test(gameSig);
+      const isEldenRing = /1245620|elden\s*ring|eldenring/.test(gameSig);
+      const isWitcher3 = /292030|witcher\s*3|witcher3/.test(gameSig);
+
+      if (
+        isCyberpunk &&
+        (topLower.has('archive') ||
+          topLower.has('r6') ||
+          topLower.has('red4ext') ||
+          topLower.has('bin') ||
+          topLower.has('mods') ||
+          topLower.has('engine'))
+      ) {
         copyDirRecursive(workDir, finalDir);
         autoBaseSubdir = '';
+        autoRouteNote = '自动识别赛博朋克 2077 目录结构 (archive/r6/red4ext/bin) → /游戏根目录';
+      } else if (isCyberpunk && topLower.has('init.lua')) {
+        const cetModSubdir = `bin/x64/plugins/cyber_engine_tweaks/mods/${sanitizeSegment(unwrappedFolderName || modSafeName)}`;
+        copyDirRecursive(workDir, path.join(finalDir, cetModSubdir));
+        autoBaseSubdir = 'bin/x64/plugins/cyber_engine_tweaks/mods';
+        autoRouteNote = `自动识别 CET Lua 模组 → /${cetModSubdir}`;
+      } else if (isCyberpunk && allRelFiles.some((f) => f.toLowerCase().endsWith('.reds'))) {
+        const redsSubdir = `r6/scripts/${sanitizeSegment(unwrappedFolderName || modSafeName)}`;
+        copyDirRecursive(workDir, path.join(finalDir, redsSubdir));
+        autoBaseSubdir = 'r6/scripts';
+        autoRouteNote = `自动识别 redscript 脚本 → /${redsSubdir}`;
+      } else if (isCyberpunk && allRelFiles.every((f) => /\.(ya?ml|txt|md)$/i.test(f)) && allRelFiles.some((f) => /\.ya?ml$/i.test(f))) {
+        const tweakSubdir = `r6/tweaks/${sanitizeSegment(unwrappedFolderName || modSafeName)}`;
+        copyDirRecursive(workDir, path.join(finalDir, tweakSubdir));
+        autoBaseSubdir = 'r6/tweaks';
+        autoRouteNote = `自动识别 TweakXL 配置 → /${tweakSubdir}`;
+      } else if (fs.existsSync(path.join(workDir, 'SubModule.xml'))) {
+        const modBase = modSubdir || 'Modules';
+        const folderName = sanitizeSegment(unwrappedFolderName || modSafeName);
+        copyDirRecursive(workDir, path.join(finalDir, modBase, folderName));
+        autoBaseSubdir = modBase;
+        autoRouteNote = `自动识别骑马与砍杀 2 模组 → /${modBase}/${folderName}`;
+      } else if (fs.existsSync(path.join(workDir, 'About', 'About.xml'))) {
+        const modBase = modSubdir || 'Mods';
+        const folderName = sanitizeSegment(unwrappedFolderName || modSafeName);
+        copyDirRecursive(workDir, path.join(finalDir, modBase, folderName));
+        autoBaseSubdir = modBase;
+        autoRouteNote = `自动识别环世界 RimWorld 模组 → /${modBase}/${folderName}`;
+      } else if (isWitcher3 && (topLower.has('dlc') || topLower.has('bin') || topLower.has('mods'))) {
+        copyDirRecursive(workDir, finalDir);
+        autoBaseSubdir = '';
+        autoRouteNote = '自动识别巫师 3 目录结构 (mods/dlc/bin) → /游戏根目录';
+      } else if (isWitcher3 && topLower.has('content') && /^mod/i.test(unwrappedFolderName)) {
+        const modBase = modSubdir || 'mods';
+        const folderName = sanitizeSegment(unwrappedFolderName);
+        copyDirRecursive(workDir, path.join(finalDir, modBase, folderName));
+        autoBaseSubdir = modBase;
+        autoRouteNote = `自动识别巫师 3 模组目录 → /${modBase}/${folderName}`;
+      } else if (isEldenRing && (topLower.has('game') || topLower.has('modengine2'))) {
+        copyDirRecursive(workDir, finalDir);
+        autoBaseSubdir = '';
+        autoRouteNote = '自动识别艾尔登法环目录结构 → /游戏根目录';
+      } else if (modSubdirTopSeg && topLower.has(modSubdirTopSeg)) {
+        // Generic anti-double-nesting across ALL universal games (nativePC, Modules, lml, data, mods, Game...)
+        copyDirRecursive(workDir, finalDir);
+        autoBaseSubdir = '';
+        autoRouteNote = `自动识别完整 ${modSubdirTopSeg}/ 目录结构 → /游戏根目录`;
       } else {
         const target = modSubdir ? path.join(finalDir, modSubdir) : finalDir;
         copyDirRecursive(workDir, target);
@@ -1675,6 +2762,7 @@ export class ModEngine {
       iconUrl: metaOverride?.iconUrl || iconDataUrl,
       categories: metaOverride?.categories?.length ? metaOverride.categories : ['本地导入'],
       dependencies: metaOverride?.dependencies ?? manifest?.dependencies ?? [],
+      nexusRequirements: metaOverride?.nexusRequirements,
       files,
       autoBaseSubdir,
       autoRouteNote,
@@ -2173,6 +3261,7 @@ export class ModEngine {
           iconUrl: item.iconUrl,
           categories: item.categories,
           dependencies: deps,
+          nexusRequirements: item.nexusRequirements,
           targetSubdirOverride:
             options.forceTargetSubdir !== undefined
               ? options.forceTargetSubdir
@@ -2725,9 +3814,43 @@ export class ModEngine {
       throw new Error('游戏目录未配置，请先指定游戏安装目录或创建本地测试沙盒。');
     }
 
-    const isScriptExtender = /(skse|sfse|f4se|nvse|obse|smapi|stardewmoddingapi|modloader)/i.test(
-      game.executablePath || ''
-    );
+    // Auto-detect installed Mod Loader executables across ALL supported games
+    // (SMAPI, SKSE64/SKSE/SKSEVR, F4SE, SFSE, NVSE, FOSE, OBSE, ModEngine 2, Bannerlord BLSE).
+    // Launching via steam://rungameid/... for games with external loaders would run the vanilla .exe,
+    // completely bypassing the Mod Loader and making all installed Mods appear inactive in-game!
+    const AUTO_MOD_LOADERS: Array<{ relPath: string; label: string }> = [
+      { relPath: 'StardewModdingAPI.exe', label: 'SMAPI 星露谷加载器' },
+      { relPath: 'skse64_loader.exe', label: 'SKSE64 脚本扩展器' },
+      { relPath: 'skse_loader.exe', label: 'SKSE 脚本扩展器' },
+      { relPath: 'sksevr_loader.exe', label: 'SKSEVR 脚本扩展器' },
+      { relPath: 'f4se_loader.exe', label: 'F4SE 辐射4 脚本扩展器' },
+      { relPath: 'sfse_loader.exe', label: 'SFSE 星空脚本扩展器' },
+      { relPath: 'nvse_loader.exe', label: 'xNVSE 新维加斯脚本扩展器' },
+      { relPath: 'fose_loader.exe', label: 'FOSE 辐射3 脚本扩展器' },
+      { relPath: 'obse_loader.exe', label: 'OBSE 上古卷轴4 脚本扩展器' },
+      { relPath: 'launchmod_eldenring.bat', label: 'ModEngine 2 加载器' },
+      { relPath: 'Game/launchmod_eldenring.bat', label: 'ModEngine 2 加载器' },
+      { relPath: 'ModEngine2/launchmod_eldenring.bat', label: 'ModEngine 2 加载器' },
+      { relPath: 'modengine2_launcher.exe', label: 'ModEngine 2 加载器' },
+      { relPath: 'Game/modengine2_launcher.exe', label: 'ModEngine 2 加载器' },
+      { relPath: 'bin/Win64_Shipping_Client/Bannerlord.BLSE.LauncherEx.exe', label: 'BLSE 骑砍2 加载器' },
+    ];
+    let detectedLoader: { absPath: string; label: string } | null = null;
+    if (!game.isSandbox && game.installPath && fs.existsSync(game.installPath)) {
+      for (const candidate of AUTO_MOD_LOADERS) {
+        const candidateAbs = path.join(game.installPath, candidate.relPath);
+        if (fs.existsSync(candidateAbs)) {
+          detectedLoader = { absPath: candidateAbs, label: candidate.label };
+          break;
+        }
+      }
+    }
+
+    const isScriptExtender =
+      Boolean(detectedLoader) ||
+      /(skse|sfse|f4se|nvse|fose|obse|smapi|stardewmoddingapi|modengine|blse|modloader)/i.test(
+        game.executablePath || ''
+      );
     const isSteamGame = Boolean(
       game.steamAppId &&
         /^\d+$/.test(game.steamAppId) &&
@@ -2736,11 +3859,25 @@ export class ModEngine {
         (game.storeSource === 'steam' || /steamapps/i.test(game.installPath))
     );
 
-    // Steam games: launch through Steam protocol / steam.exe -applaunch so Steam wakes up automatically
-    // and handles DRM, cloud saves, overlay, and BepInEx/doorstop hooks cleanly on the visible desktop!
+    // Steam games without a dedicated loader executable: launch through Steam protocol / steam.exe -applaunch
     if (isSteamGame) {
       const steamUrl = `steam://rungameid/${game.steamAppId}`;
       const args = game.launchArgs ? game.launchArgs.split(/\s+/).filter(Boolean) : [];
+      // Cyberpunk 2077 REDmod: automatically pass -modded when <gameRoot>/mods/ has REDmod packages
+      const isCyberpunk = game.steamAppId === '1091500' || game.nexusDomain === 'cyberpunk2077';
+      if (
+        isCyberpunk &&
+        !args.includes('-modded') &&
+        fs.existsSync(path.join(game.installPath, 'mods'))
+      ) {
+        try {
+          if (fs.readdirSync(path.join(game.installPath, 'mods')).length > 0) {
+            args.push('-modded');
+          }
+        } catch {
+          // ignore
+        }
+      }
 
       let launchedViaSteamExe = false;
       if (this.isElectron) {
@@ -2763,15 +3900,22 @@ export class ModEngine {
         command: steamUrl,
         launchMode: 'steam',
         steamUrl: launchedViaSteamExe ? undefined : steamUrl,
+        note: launchedViaSteamExe && args.includes('-modded')
+          ? '已自动附加 -modded 参数通过 Steam 启动赛博朋克 2077，REDmod / CET / ArchiveXL 将自动加载'
+          : undefined,
       };
     }
 
-    if (!game.executablePath) {
-      throw new Error('未配置启动程序路径，请在游戏设置中指定 .exe 或启动脚本。');
-    }
-    const exeAbs = path.isAbsolute(game.executablePath)
-      ? game.executablePath
-      : path.join(game.installPath, game.executablePath);
+    const exeAbs = detectedLoader
+      ? detectedLoader.absPath
+      : (() => {
+          if (!game.executablePath) {
+            throw new Error('未配置启动程序路径，请在游戏设置中指定 .exe 或启动脚本。');
+          }
+          return path.isAbsolute(game.executablePath)
+            ? game.executablePath
+            : path.join(game.installPath, game.executablePath);
+        })();
 
     if (!fs.existsSync(exeAbs)) {
       throw new Error(`找不到启动文件：${exeAbs}`);
@@ -2780,8 +3924,9 @@ export class ModEngine {
     // In browser preview mode hosted by background dev server, spawning a local GUI .exe
     // directly would attach to a non-interactive background desktop (audio only, no visible window).
     if (!this.isElectron && !game.isSandbox) {
-      const note =
-        '浏览器预览服务运行在后台进程中，直接拉起本地 .exe 会出现“只有声音无画面”。请双击项目根目录的「启动_Star_Modmanager.bat」以独立桌面端启动游戏！';
+      const note = detectedLoader
+        ? `检测到已安装 ${detectedLoader.label}（${path.basename(exeAbs)}），为确保已安装 Mod 在游戏内生效，请在桌面端 Star_Modmanager.exe 点击「启动游戏」直接拉起该加载器！`
+        : '浏览器预览服务运行在后台进程中，直接拉起本地 .exe 会出现“只有声音无画面”。请双击桌面端 Star_Modmanager.exe 启动游戏！';
       this.addLog('warn', `需在桌面端启动本地游戏：${game.name}`, exeAbs);
       this.emitState();
       return {
@@ -2797,6 +3942,7 @@ export class ModEngine {
     const isScript = /\.(bat|cmd)$/i.test(exeAbs);
     const workDir = path.dirname(exeAbs) || game.installPath;
     const launchedAt = Date.now();
+    const useDetachedConsole = Boolean(detectedLoader);
     const child = isScript
       ? spawn('cmd.exe', ['/c', 'start', '""', exeAbs, ...args], {
           cwd: workDir,
@@ -2806,7 +3952,7 @@ export class ModEngine {
         })
       : spawn(exeAbs, args, {
           cwd: workDir,
-          detached: false,
+          detached: useDetachedConsole,
           windowsHide: false,
           stdio: 'ignore',
         });
@@ -2814,6 +3960,9 @@ export class ModEngine {
     if (isScript) {
       child.unref();
     } else {
+      if (useDetachedConsole) {
+        child.unref();
+      }
       // Real-time crash watchdog: detect rapid non-zero exit codes (e.g. 0xC0000005 / 0xC0000135)
       child.on('exit', (code) => {
         const elapsed = Date.now() - launchedAt;
@@ -2826,9 +3975,18 @@ export class ModEngine {
       });
     }
 
-    this.addLog('success', `已启动游戏：${game.name}`, exeAbs);
+    const launchNote = detectedLoader
+      ? `已自动通过 ${detectedLoader.label} (${path.basename(exeAbs)}) 启动，所有已部署 Mod 将随之加载！`
+      : undefined;
+    this.addLog(
+      'success',
+      detectedLoader
+        ? `通过 ${detectedLoader.label} 启动游戏：${game.name}`
+        : `已启动游戏：${game.name}`,
+      exeAbs
+    );
     this.emitState();
-    return { launched: true, command: exeAbs, launchMode: 'exe' };
+    return { launched: true, command: exeAbs, launchMode: 'exe', note: launchNote };
   }
 
   // ==================== Crash Diagnostics & 50/50 Binary Search ====================

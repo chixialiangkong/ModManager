@@ -20,6 +20,9 @@ import type {
   GameProfile,
   InstalledMod,
   ModUpdateInfo,
+  NexusRequirementItem,
+  NexusRequirementsInstallResult,
+  NexusRequirementStatus,
   NxmIncomingEvent,
   OnlineModItem,
   PendingModInstallPrompt,
@@ -95,6 +98,14 @@ export interface StarAPI {
   resolveMissingDependencies: (
     gameId: string
   ) => Promise<{ enabledCount: number; installedCount: number; failed: string[] }>;
+  checkNexusRequirementsStatus: (
+    gameId: string,
+    requirements: NexusRequirementItem[]
+  ) => Promise<NexusRequirementStatus[]>;
+  installNexusRequirements: (
+    gameId: string,
+    requirements: NexusRequirementItem[]
+  ) => Promise<NexusRequirementsInstallResult>;
   checkUpdatesForGame: (gameId: string) => Promise<ModUpdateInfo[]>;
   updateInstalledMod: (gameId: string, update: ModUpdateInfo) => Promise<InstalledMod | null>;
   setModTargetSubdir: (
@@ -257,6 +268,10 @@ const api: StarAPI = {
   installFramework: (gameId, frameworkId) =>
     ipcRenderer.invoke('framework:install', gameId, frameworkId),
   resolveMissingDependencies: (gameId) => ipcRenderer.invoke('mod:resolveDeps', gameId),
+  checkNexusRequirementsStatus: (gameId, requirements) =>
+    ipcRenderer.invoke('mod:checkNexusReqs', gameId, requirements),
+  installNexusRequirements: (gameId, requirements) =>
+    ipcRenderer.invoke('mod:installNexusReqs', gameId, requirements),
   checkUpdatesForGame: (gameId) => ipcRenderer.invoke('mod:checkUpdates', gameId),
   updateInstalledMod: (gameId, update) => ipcRenderer.invoke('mod:updateOne', gameId, update),
   setModTargetSubdir: (gameId, modId, targetSubdir) =>

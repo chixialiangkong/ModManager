@@ -74,6 +74,8 @@ export interface InstalledMod {
   iconUrl?: string;
   categories: string[];
   dependencies: string[];
+  /** Structured Nexus prerequisites (if installed from Nexus Mods) */
+  nexusRequirements?: NexusRequirementItem[];
   /** Relative paths of staged files (relative to auto-detected deploy root) */
   files: string[];
   /**
@@ -162,6 +164,35 @@ export interface OnlineModVersion {
   icon?: string;
 }
 
+export interface NexusRequirementItem {
+  modId: number;
+  modName: string;
+  domain: string;
+  notes?: string;
+  url?: string;
+  external?: boolean;
+}
+
+export interface NexusRequirementStatus {
+  requirement: NexusRequirementItem;
+  installed: boolean;
+  detectedSource?: 'managed' | 'disk' | 'framework';
+  detectedDetail?: string;
+}
+
+export interface NexusRequirementsInstallResult {
+  installedCount: number;
+  installedNames: string[];
+  browserOpenItems: Array<{
+    modId: number;
+    modName: string;
+    domain: string;
+    url: string;
+  }>;
+  skippedExternal: NexusRequirementItem[];
+  failedItems: Array<{ modName: string; error: string }>;
+}
+
 export interface OnlineModItem {
   id: string;
   source: 'thunderstore' | 'nexus' | 'custom-url';
@@ -180,6 +211,7 @@ export interface OnlineModItem {
   fileSize?: number;
   updatedAt: string;
   dependencies: string[];
+  nexusRequirements?: NexusRequirementItem[];
   versions?: OnlineModVersion[];
   isDeprecated?: boolean;
   nexusModId?: number;

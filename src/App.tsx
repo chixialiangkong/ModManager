@@ -8,6 +8,7 @@ import type {
   FrameworkStatusItem,
   GameConfig,
   ModUpdateInfo,
+  NexusRequirementItem,
   OnlineModItem,
   PendingModInstallPrompt,
   ProcessCrashAlert,
@@ -251,7 +252,8 @@ export const App: React.FC = () => {
       toast.success(
         res.launchMode === 'steam'
           ? `正在通过 Steam 启动 ${activeGame.name}`
-          : `正在启动 ${activeGame.name}`
+          : `正在启动 ${activeGame.name}`,
+        res.note ? { description: res.note, duration: 7000 } : undefined
       );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -483,6 +485,63 @@ export const App: React.FC = () => {
     if (count > 0) await refreshState();
   };
 
+  const handleInstallNexusRequirements = async (
+    requirements: NexusRequirementItem[],
+    parentName?: string
+  ) => {
+    if (!activeGame || requirements.length === 0) return;
+    const loadingId = toast.loading(
+      `正在检测并获取${parentName ? `「${parentName}」的` : ''}缺失前置模组...`
+    );
+    try {
+      const res = await starApi.installNexusRequirements(activeGame.id, requirements);
+      toast.dismiss(loadingId);
+      await refreshState();
+      await refreshFrameworks(activeGame.id);
+
+      for (const item of res.browserOpenItems) {
+        void starApi.openNexusDownloadWindow(item.url, item.modName);
+      }
+
+      if (res.browserOpenItems.length > 0) {
+        shownSlowDownloadTipRef.current = true;
+        const openedNames = res.browserOpenItems.map((i) => i.modName).join('、');
+        const autoPart =
+          res.installedCount > 0 ? `已直接安装 ${res.installedNames.join('、')}；` : '';
+        toast.warning(`已在浏览器打开 ${res.browserOpenItems.length} 个缺失前置下载页`, {
+          description: `${autoPart}请在打开的网页（${openedNames}）中依次点击 “Slow Download”，Star_Modmanager 将自动多线程接管安装。`,
+          duration: 10000,
+        });
+      } else if (res.installedCount > 0) {
+        toast.success(`已自动补齐 ${res.installedCount} 个前置模组`, {
+          description: res.installedNames.join('、'),
+        });
+      } else if (res.failedItems.length > 0) {
+        toast.warning('部分前置模组未能自动拉取', {
+          description: res.failedItems.map((f) => `${f.modName}: ${f.error}`).join('；'),
+        });
+      } else {
+        toast.success('所需前置模组均已在本地就绪');
+      }
+    } catch (err) {
+      toast.dismiss(loadingId);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      if (rawMsg.includes('NEXUS_MISSING_API_KEY')) {
+        toast.warning('在 Nexus 内下载前置需先配置 Personal API Key', {
+          description:
+            '打开 https://next.nexusmods.com/settings/api-keys 滑到页面最底部申请 Personal API Key，填写到「系统与接口」后即可自动下载或捕获 nxm://。',
+          action: {
+            label: '去 Nexus 申请 Key',
+            onClick: () => starApi.openExternal('https://next.nexusmods.com/settings/api-keys'),
+          },
+          duration: 12000,
+        });
+      } else {
+        toast.error(`前置补齐失败：${cleanErrorMessage(err)}`);
+      }
+    }
+  };
+
   const handleInstallOnlineMod = async (
     item: OnlineModItem,
     options?: { versionNumber?: string; fileId?: number; installDependencies?: boolean }
@@ -492,18 +551,51 @@ export const App: React.FC = () => {
       item.source === 'nexus'
         ? toast.loading(`正在连接 Nexus 获取下载信息：${item.name}`)
         : toast.info(`开始下载并一键安装：${item.name}`);
+
+    let autoInstalledPrereqs: string[] = [];
+    let openedPrereqs: Array<{ modName: string; url: string }> = [];
+
     try {
+      // Automatically detect & co-download missing Nexus prerequisites when requested
+      if (
+        item.source === 'nexus' &&
+        options?.installDependencies !== false &&
+        item.nexusRequirements &&
+        item.nexusRequirements.length > 0
+      ) {
+        const reqStatuses = await starApi.checkNexusRequirementsStatus(
+          activeGame.id,
+          item.nexusRequirements
+        );
+        const missingReqs = reqStatuses
+          .filter((s) => !s.installed && !s.requirement.external && s.requirement.modId > 0)
+          .map((s) => s.requirement);
+
+        if (missingReqs.length > 0) {
+          const reqRes = await starApi.installNexusRequirements(activeGame.id, missingReqs);
+          autoInstalledPrereqs = reqRes.installedNames;
+          openedPrereqs = reqRes.browserOpenItems.map((b) => ({
+            modName: b.modName,
+            url: b.url,
+          }));
+          for (const b of reqRes.browserOpenItems) {
+            void starApi.openNexusDownloadWindow(b.url, b.modName);
+          }
+        }
+      }
+
       const mod = await starApi.installOnlineMod(activeGame.id, item, options);
       toast.dismiss(loadingToastId);
       await refreshState();
       await refreshFrameworks(activeGame.id);
       if (mod) {
+        const prereqSuffix =
+          autoInstalledPrereqs.length > 0
+            ? `（已同时补齐前置：${autoInstalledPrereqs.join('、')}）`
+            : '';
         toast.success(`一键安装完成：${mod.name} v${mod.version}`, {
           description:
-            mod.autoRouteNote ||
-            (activeGame.installPath
-              ? '已入库并按规则同步部署'
-              : '已安全入库，绑定游戏目录后即可一键部署'),
+            `${mod.autoRouteNote || (activeGame.installPath ? '已入库并按规则同步部署' : '已安全入库，绑定游戏目录后即可一键部署')}${prereqSuffix}`,
         });
       }
     } catch (err) {
@@ -527,8 +619,28 @@ export const App: React.FC = () => {
           ? `${item.packageUrl}?tab=files&file_id=${fid}&nmm=1`
           : `${item.packageUrl}?tab=files`;
         void starApi.openNexusDownloadWindow(filesUrl, item.name);
-        // Only show the amber warning reminder on the FIRST click after opening the app!
-        if (!shownSlowDownloadTipRef.current) {
+
+        if (openedPrereqs.length > 0 || autoInstalledPrereqs.length > 0) {
+          shownSlowDownloadTipRef.current = true;
+          const prereqNames = openedPrereqs.map((p) => p.modName).join('、');
+          const autoDesc =
+            autoInstalledPrereqs.length > 0
+              ? `已自动安装前置：${autoInstalledPrereqs.join('、')}；`
+              : '';
+          toast.warning(
+            openedPrereqs.length > 0
+              ? `已同步打开 ${openedPrereqs.length} 个缺失前置与主 Mod 下载页`
+              : '请在打开的网页中点击 “Slow Download”',
+            {
+              description:
+                openedPrereqs.length > 0
+                  ? `${autoDesc}检测到缺失前置：${prereqNames}。请在打开的浏览器标签页依次点击 “Slow Download”，Star_Modmanager 将自动多线程接管并全部安装。`
+                  : `${autoDesc}请在打开的网页中点击 “Slow Download”，之后将自动唤起软件高速下载安装。`,
+              duration: 11000,
+            }
+          );
+        } else if (!shownSlowDownloadTipRef.current) {
+          // Only show the amber warning reminder on the FIRST click after opening the app!
           shownSlowDownloadTipRef.current = true;
           toast.warning('请在打开的网页中点击 “Slow Download”', {
             description:
@@ -788,6 +900,7 @@ export const App: React.FC = () => {
               settings={appState.settings}
               tasks={tasks}
               onInstallOnlineMod={handleInstallOnlineMod}
+              onInstallNexusRequirements={handleInstallNexusRequirements}
               onInstallDirectUrl={handleInstallDirectUrl}
               onUpdateGameCommunity={async (slug) => {
                 await starApi.updateGame(activeGame.id, { thunderstoreCommunity: slug });

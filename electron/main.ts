@@ -209,6 +209,12 @@ function registerIpcHandlers(): void {
     engine.installFramework(gameId, frameworkId)
   );
   ipcMain.handle('mod:resolveDeps', (_e, gameId) => engine.resolveMissingDependencies(gameId));
+  ipcMain.handle('mod:checkNexusReqs', (_e, gameId, requirements) =>
+    engine.checkNexusRequirementsStatus(gameId, requirements)
+  );
+  ipcMain.handle('mod:installNexusReqs', (_e, gameId, requirements) =>
+    engine.installNexusRequirements(gameId, requirements)
+  );
   ipcMain.handle('mod:checkUpdates', (_e, gameId) => engine.checkUpdatesForGame(gameId));
   ipcMain.handle('mod:updateOne', (_e, gameId, update) =>
     engine.updateInstalledMod(gameId, update)

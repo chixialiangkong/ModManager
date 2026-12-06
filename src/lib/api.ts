@@ -93,6 +93,10 @@ const webFallbackAPI: StarAPI = {
 
   installLocalMod: (gameId, sourcePath) => rpc('installLocalMod', gameId, sourcePath),
   installOnlineMod: (gameId, item, options) => rpc('installOnlineMod', gameId, item, options),
+  checkNexusRequirementsStatus: (gameId, requirements) =>
+    rpc('checkNexusRequirementsStatus', gameId, requirements),
+  installNexusRequirements: (gameId, requirements) =>
+    rpc('installNexusRequirements', gameId, requirements),
   installDirectUrl: (gameId, url, customName) => rpc('installDirectUrl', gameId, url, customName),
   toggleMod: (gameId, modId, enabled) => rpc('toggleMod', gameId, modId, enabled),
   setAllModsEnabled: (gameId, enabled) => rpc('setAllModsEnabled', gameId, enabled),

@@ -19,12 +19,16 @@ import {
   FileArchive,
   Languages,
   Zap,
+  CheckCircle2,
+  AlertTriangle,
 } from 'lucide-react';
 import type {
   AppSettings,
   DownloadTask,
   GameConfig,
   InstalledMod,
+  NexusRequirementItem,
+  NexusRequirementStatus,
   OnlineModItem,
 } from '@shared/types';
 import { formatBytes, formatDownloads } from '@shared/conflicts';
@@ -40,6 +44,10 @@ interface OnlineStoreViewProps {
   onInstallOnlineMod: (
     item: OnlineModItem,
     options?: { versionNumber?: string; fileId?: number; installDependencies?: boolean }
+  ) => Promise<void>;
+  onInstallNexusRequirements: (
+    requirements: NexusRequirementItem[],
+    parentName?: string
   ) => Promise<void>;
   onInstallDirectUrl: (url: string, customName?: string) => Promise<void>;
   onUpdateGameCommunity: (community: string) => Promise<void>;
@@ -77,6 +85,7 @@ export const OnlineStoreView: React.FC<OnlineStoreViewProps> = ({
   settings,
   tasks,
   onInstallOnlineMod,
+  onInstallNexusRequirements,
   onInstallDirectUrl,
   onUpdateGameCommunity,
   onUpdateGameNexusDomain,
@@ -107,6 +116,9 @@ export const OnlineStoreView: React.FC<OnlineStoreViewProps> = ({
   const [nexusFiles, setNexusFiles] = useState<NexusModFileEntry[]>([]);
   const [loadingNexusFiles, setLoadingNexusFiles] = useState(false);
   const [selectedNexusFileId, setSelectedNexusFileId] = useState<number | undefined>(undefined);
+  const [nexusReqStatuses, setNexusReqStatuses] = useState<NexusRequirementStatus[]>([]);
+  const [loadingNexusReqs, setLoadingNexusReqs] = useState(false);
+  const [installingNexusReqs, setInstallingNexusReqs] = useState(false);
 
   const [directUrl, setDirectUrl] = useState('');
   const [directName, setDirectName] = useState('');
@@ -325,16 +337,61 @@ export const OnlineStoreView: React.FC<OnlineStoreViewProps> = ({
     installedKeys.has(item.fullName.toLowerCase()) ||
     installedKeys.has(item.name.toLowerCase());
 
+  const refreshSelectedNexusReqs = useCallback(
+    async (item: OnlineModItem | null) => {
+      if (!item || item.source !== 'nexus' || !item.nexusRequirements?.length) {
+        setNexusReqStatuses([]);
+        return;
+      }
+      setLoadingNexusReqs(true);
+      try {
+        const statuses = await starApi.checkNexusRequirementsStatus(
+          game.id,
+          item.nexusRequirements
+        );
+        setNexusReqStatuses(statuses);
+      } catch {
+        setNexusReqStatuses(
+          item.nexusRequirements.map((requirement) => ({ requirement, installed: false }))
+        );
+      } finally {
+        setLoadingNexusReqs(false);
+      }
+    },
+    [game.id]
+  );
+
+  useEffect(() => {
+    if (selectedItem?.source === 'nexus' && selectedItem.nexusRequirements?.length) {
+      void refreshSelectedNexusReqs(selectedItem);
+    }
+  }, [installedMods.length, selectedItem, refreshSelectedNexusReqs]);
+
+  const missingNexusDownloadableReqs = useMemo(
+    () =>
+      nexusReqStatuses
+        .filter((s) => !s.installed && !s.requirement.external && s.requirement.modId > 0)
+        .map((s) => s.requirement),
+    [nexusReqStatuses]
+  );
+
   const handleOpenDetail = async (item: OnlineModItem) => {
     setSelectedItem(item);
     setSelectedVersion(item.version);
     setNexusFiles([]);
     setSelectedNexusFileId(undefined);
+    setNexusReqStatuses([]);
 
     if (item.source === 'nexus' && item.nexusDomain && item.nexusModId) {
       setLoadingNexusFiles(true);
+      const reqPromise = item.nexusRequirements?.length
+        ? refreshSelectedNexusReqs(item)
+        : Promise.resolve();
       try {
-        const files = await starApi.getNexusModFiles(item.nexusDomain, item.nexusModId);
+        const [files] = await Promise.all([
+          starApi.getNexusModFiles(item.nexusDomain, item.nexusModId),
+          reqPromise,
+        ]);
         setNexusFiles(files);
         setSelectedNexusFileId(files[0]?.fileId);
       } catch {
@@ -366,7 +423,7 @@ export const OnlineStoreView: React.FC<OnlineStoreViewProps> = ({
         {/* Clean Light Source & Search Toolbar */}
         <div className="px-7 py-3.5 border-b border-[#EAECEF] space-y-3 shrink-0 bg-white">
           <div className="flex items-center justify-between gap-3 flex-wrap">
-            <div className="flex items-center rounded-full bg-[#F4F4F5] p-1">
+            <div className="flex items-center rounded-full bg-[#F4F4F5] p-1 shrink-0">
               {(
                 [
                   { id: 'thunderstore', label: 'Thunderstore' },
@@ -382,7 +439,7 @@ export const OnlineStoreView: React.FC<OnlineStoreViewProps> = ({
                     setCategory('ALL');
                     setPage(1);
                   }}
-                  className={`px-3.5 py-1.5 rounded-full text-[12.5px] font-medium transition-colors cursor-pointer ${
+                  className={`px-3.5 py-1.5 rounded-full text-[12.5px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                     source === s.id
                       ? 'bg-white text-[#0D0D0D] shadow-[0_1px_2px_rgba(0,0,0,0.06)] font-semibold'
                       : 'text-[#52525B] hover:text-[#0D0D0D]'
@@ -394,8 +451,8 @@ export const OnlineStoreView: React.FC<OnlineStoreViewProps> = ({
             </div>
 
             {source !== 'custom-url' && (
-              <div className="flex items-center gap-2 flex-1 justify-end min-w-[240px]">
-                <div className="relative flex-1 max-w-[300px]">
+              <div className="flex items-center gap-2 flex-1 justify-end flex-wrap min-w-[260px]">
+                <div className="relative flex-1 min-w-[160px] max-w-[300px]">
                   <Search className="w-4 h-4 text-[#9CA3AF] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="text"
@@ -832,9 +889,14 @@ export const OnlineStoreView: React.FC<OnlineStoreViewProps> = ({
                                 {t(cat)}
                               </span>
                             ))}
-                            {item.dependencies.length > 0 && (
-                              <span className="px-2 py-0.5 rounded-full text-[10.5px] bg-[#EFF6FF] text-[#1D4ED8] font-medium tabular-nums">
-                                {item.dependencies.length} 前置
+                            {(item.nexusRequirements?.length || item.dependencies.length) > 0 && (
+                              <span
+                                title={`前置依赖：${(
+                                  item.nexusRequirements?.map((r) => r.modName) || item.dependencies
+                                ).join('、')}`}
+                                className="px-2 py-0.5 rounded-full text-[10.5px] bg-[#EFF6FF] text-[#1D4ED8] font-medium tabular-nums"
+                              >
+                                {item.nexusRequirements?.length || item.dependencies.length} 前置
                               </span>
                             )}
                           </div>
@@ -1072,7 +1134,132 @@ export const OnlineStoreView: React.FC<OnlineStoreViewProps> = ({
               </div>
             )}
 
-            {selectedItem.dependencies.length > 0 && (
+            {selectedItem.source === 'nexus' &&
+            selectedItem.nexusRequirements &&
+            selectedItem.nexusRequirements.length > 0 ? (
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="text-[12px] font-semibold text-[#71717A] flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5" />
+                    <span>前置模组依赖 ({selectedItem.nexusRequirements.length})</span>
+                    {loadingNexusReqs && <Loader2 className="w-3 h-3 animate-spin" />}
+                  </h4>
+                  <label className="flex items-center gap-1.5 text-[11.5px] text-[#3F3F46] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={autoDeps}
+                      onChange={(e) => setAutoDeps(e.target.checked)}
+                      className="accent-[#0D0D0D] rounded"
+                    />
+                    <span>连带下载缺失前置</span>
+                  </label>
+                </div>
+
+                <div className="space-y-1.5">
+                  {(nexusReqStatuses.length > 0
+                    ? nexusReqStatuses
+                    : selectedItem.nexusRequirements.map(
+                        (requirement): NexusRequirementStatus => ({
+                          requirement,
+                          installed: false,
+                        })
+                      )
+                  ).map((st) => {
+                    const req = st.requirement;
+                    const reqUrl =
+                      req.url ||
+                      (req.modId > 0
+                        ? `https://www.nexusmods.com/${req.domain}/mods/${req.modId}`
+                        : undefined);
+                    return (
+                      <div
+                        key={`${req.domain}_${req.modId}_${req.modName}`}
+                        className={`rounded-xl px-3 py-2 border flex items-center justify-between gap-2 ${
+                          st.installed
+                            ? 'bg-[#F0FDF4]/60 border-[#BBF7D0]'
+                            : 'bg-[#FFFBEB]/80 border-[#FDE68A]'
+                        }`}
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          {st.installed ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[#059669] shrink-0 mt-0.5" />
+                          ) : (
+                            <AlertTriangle className="w-3.5 h-3.5 text-[#D97706] shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="text-[12px] font-semibold text-[#0D0D0D] truncate">
+                              {req.modName}
+                            </div>
+                            <div
+                              className={`text-[10.5px] truncate ${
+                                st.installed ? 'text-[#047857]' : 'text-[#B45309]'
+                              }`}
+                            >
+                              {st.installed
+                                ? `已就绪${st.detectedDetail ? ` · ${st.detectedDetail}` : ''}`
+                                : req.external || !req.modId
+                                  ? '站外前置 · 请打开链接手动安装'
+                                  : '缺失前置 · 安装主 Mod 时将连带下载'}
+                            </div>
+                          </div>
+                        </div>
+
+                        {reqUrl && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenExternal(reqUrl)}
+                            title={`打开 ${req.modName} 页面`}
+                            className="p-1 rounded-lg text-[#71717A] hover:text-[#0D0D0D] hover:bg-white/80 cursor-pointer shrink-0"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {!loadingNexusReqs && missingNexusDownloadableReqs.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={installingNexusReqs}
+                    onClick={async () => {
+                      setInstallingNexusReqs(true);
+                      try {
+                        await onInstallNexusRequirements(
+                          missingNexusDownloadableReqs,
+                          selectedItem.name
+                        );
+                        await refreshSelectedNexusReqs(selectedItem);
+                      } finally {
+                        setInstallingNexusReqs(false);
+                      }
+                    }}
+                    className="btn-tactile w-full h-8.5 rounded-xl bg-[#FFFBEB] hover:bg-[#FEF3C7] border border-[#FCD34D] text-[#92400E] text-[12px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {installingNexusReqs ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {installingNexusReqs
+                        ? '正在拉取缺失前置...'
+                        : `单独一键补齐缺失前置 (${missingNexusDownloadableReqs.length})`}
+                    </span>
+                  </button>
+                )}
+
+                {!loadingNexusReqs &&
+                  nexusReqStatuses.length > 0 &&
+                  nexusReqStatuses.every((s) => s.installed) && (
+                    <div className="text-[11px] text-[#047857] flex items-center gap-1.5 px-1">
+                      <Check className="w-3.5 h-3.5 shrink-0" />
+                      <span>全部前置均已在本地检测到，可直接安装本 Mod</span>
+                    </div>
+                  )}
+              </div>
+            ) : selectedItem.dependencies.length > 0 ? (
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
                   <h4 className="text-[12px] font-semibold text-[#71717A] flex items-center gap-1.5">
@@ -1100,7 +1287,7 @@ export const OnlineStoreView: React.FC<OnlineStoreViewProps> = ({
                   ))}
                 </div>
               </div>
-            )}
+            ) : null}
 
             <div className="text-[11.5px] text-[#9CA3AF] flex items-center gap-1.5">
               <Clock className="w-3.5 h-3.5" />
@@ -1124,7 +1311,11 @@ export const OnlineStoreView: React.FC<OnlineStoreViewProps> = ({
               >
                 <Download className="w-4 h-4" />
                 <span>
-                  {isInstalled(selectedItem) ? '重新安装 / 更新' : '一键下载并安装'}
+                  {isInstalled(selectedItem)
+                    ? '重新安装 / 更新'
+                    : autoDeps && missingNexusDownloadableReqs.length > 0
+                      ? `一键安装（含 ${missingNexusDownloadableReqs.length} 个前置）`
+                      : '一键下载并安装'}
                 </span>
               </button>
               {selectedItem.packageUrl && (

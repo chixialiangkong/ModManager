@@ -185,6 +185,18 @@ export function starDevApiPlugin(): Plugin {
                 eng.getState().settings.nexusApiKey
               );
               break;
+            case 'checkNexusRequirementsStatus':
+              result = eng.checkNexusRequirementsStatus(
+                args[0] as string,
+                args[1] as Parameters<ModEngine['checkNexusRequirementsStatus']>[1]
+              );
+              break;
+            case 'installNexusRequirements':
+              result = await eng.installNexusRequirements(
+                args[0] as string,
+                args[1] as Parameters<ModEngine['installNexusRequirements']>[1]
+              );
+              break;
             case 'installLocalMod':
               result = await eng.installLocalMod(args[0] as string, args[1] as string);
               break;
