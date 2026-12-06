@@ -845,10 +845,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div>
               <div className="text-[13.5px] font-semibold text-[#0D0D0D] flex items-center gap-1.5">
                 <Link className="w-4 h-4 text-[#2563EB]" />
-                <span>nxm:// 自动协议注册与应用内捕获</span>
+                <span>nxm:// 自动协议注册与浏览器一键唤起</span>
               </div>
               <p className="mt-1 text-[12px] text-[#71717A]">
-                桌面端启动时自动注册 nxm:// 协议；在应用内小窗或外部浏览器点击 Nexus 的 “Slow Download / Mod Manager Download” 时自动接管并启动多线程分片 + CDN 优选下载安装。
+                桌面端启动时已自动注册 nxm:// 协议；在 Chrome / Edge 打开 Nexus 官方页点击 “Slow Download / Mod Manager Download” 时自动唤起 Star_Modmanager 并走内置多线程分片 + CDN 优选下载安装。
               </p>
             </div>
             <button

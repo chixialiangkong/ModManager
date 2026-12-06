@@ -217,9 +217,9 @@ function buildDownloadErrorInfo(
 
   if (rawMessage.includes('NEXUS_FREE_USE_NXM')) {
     return {
-      error: cleaned || 'Nexus 免费账号需在官方下载页点击 Slow Download',
+      error: cleaned || 'Nexus 免费账号需在默认浏览器点击 Slow Download',
       errorHint:
-        '点击下方「打开应用内 Nexus 下载页」后在官方页面点一下 Slow Download，小窗捕获 nxm:// 后会自动关闭并立即启动内置 8 线程分片 + CDN 优选下载安装。',
+        '已在你的系统默认浏览器（Chrome / Edge）打开 Nexus 目标文件页：点击页面中的 Slow Download，浏览器会通过已自动注册的 nxm:// 协议唤起 Star_Modmanager 并启动内置 8 线程分片 + CDN 优选下载安装。',
       errorKind: 'nexus-free-nxm',
       fallbackUrl,
     };
@@ -1788,7 +1788,7 @@ export class ModEngine {
         errInfo.errorKind === 'missing-nexus-key'
           ? '请先配置 Nexus Personal API Key'
           : errInfo.errorKind === 'nexus-free-nxm'
-            ? '请在应用内官方下载页点击 Slow Download'
+            ? '请在浏览器官方下载页点击 Slow Download'
             : '下载/安装出错（可断点续传）';
       task.canRetry =
         errInfo.errorKind !== 'missing-nexus-key' && errInfo.errorKind !== 'nexus-free-nxm';

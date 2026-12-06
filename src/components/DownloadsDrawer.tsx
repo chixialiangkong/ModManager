@@ -275,7 +275,7 @@ export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({
                             className="btn-tactile h-7 px-3 rounded-full bg-[#0D0D0D] hover:bg-[#27272A] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
                           >
                             <ExternalLink className="w-3 h-3" />
-                            <span>打开应用内 Nexus 下载页</span>
+                            <span>在浏览器打开 Nexus 下载页</span>
                           </button>
                         ) : (
                           <>

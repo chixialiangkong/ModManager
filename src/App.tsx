@@ -493,9 +493,9 @@ export const App: React.FC = () => {
           ? `${item.packageUrl}?tab=files&file_id=${fid}&nmm=1`
           : `${item.packageUrl}?tab=files`;
         void starApi.openNexusDownloadWindow(filesUrl, item.name);
-        toast.info(`已打开应用内 Nexus 官方下载页：${item.name}`, {
+        toast.info(`已在系统浏览器打开 Nexus 官方下载页：${item.name}`, {
           description:
-            '免费账号点击页面中的 “Slow Download” 后，小窗将自动关闭并立刻走内置多线程分片 + CDN 优选下载安装！',
+            '在 Chrome / Edge 中点击 “Slow Download” 后，会自动通过 nxm:// 唤起 Star_Modmanager 并启动内置 8 线程 + CDN 优选下载！',
           action: {
             label: '重新打开下载页',
             onClick: () => starApi.openNexusDownloadWindow(filesUrl, item.name),

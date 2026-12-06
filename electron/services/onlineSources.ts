@@ -1042,7 +1042,7 @@ export class OnlineSourcesService {
 
     if (linkRes.status === 403) {
       throw new Error(
-        `NEXUS_FREE_USE_NXM[fileId=${targetFileId}]: Nexus 免费账号需在官方页面点击 “Slow Download” 触发一次性下载授权；已自动为你打开应用内下载页，点击后将自动关闭并启动多线程下载。`
+        `NEXUS_FREE_USE_NXM[fileId=${targetFileId}]: Nexus 免费账号需在系统浏览器官方页点击 “Slow Download” 触发授权；已自动在默认浏览器打开目标文件页，点击后将自动唤起 Star_Modmanager 接管多线程下载。`
       );
     }
     if (!linkRes.ok) {

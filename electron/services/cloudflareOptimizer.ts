@@ -3,8 +3,6 @@ import type { CloudflareNodeResult, CloudflareTestProgress } from '../../shared/
 
 export const CF_ACCELERATED_DOMAINS = [
   'api.nexusmods.com',
-  'www.nexusmods.com',
-  'next.nexusmods.com',
   'staticdelivery.nexusmods.com',
   'cf-files.nexusmods.com',
   'thunderstore.io',
