@@ -22,8 +22,8 @@
 
 前往本仓库右侧 **[Releases](https://github.com/chixialiangkong/ModManager/releases)** 页面下载最新版本：
 
-- **`Star_Modmanager-Setup-1.0.0.exe`（推荐 · 标准安装版）**：支持自定义安装目录、创建桌面快捷方式与自动注册 `nxm://` 协议。
-- **`Star_Modmanager-1.0.0-Portable.exe`（免安装便携版）**：单文件双击即用，同样会在启动时自动注册 `nxm://` 协议。
+- **`Star_Modmanager-Setup-1.0.1.exe`（推荐 · 标准安装版）**：支持自定义安装目录、创建桌面快捷方式与自动注册 `nxm://` 协议。
+- **`Star_Modmanager-1.0.1-Portable.exe`（免安装便携版）**：单文件双击即用，同样会在启动时自动注册 `nxm://` 协议。
 
 ---
 
