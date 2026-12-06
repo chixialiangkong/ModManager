@@ -903,27 +903,38 @@ export function discoverCrashLogsForGame(game: GameConfig, userDataDir?: string)
     scanDirLogs(game.installPath, '游戏目录', 4);
   }
 
-  // 3. Build robust matching tokens (handles spaces like "Stardew Valley" -> "stardewvalley", Unreal project prefixes, etc.)
+  // 3. Build strict matching rules so "Stardew Valley" never falsely matches "Monument Valley 3"
   const home = os.homedir();
   const gameSig = `${game.steamAppId || ''} ${game.nexusDomain || ''} ${game.name}`.toLowerCase();
-  const tokenSet = new Set<string>(
-    game.name
-      .toLowerCase()
-      .split(/[^a-z0-9]+/)
-      .filter((t) => t.length >= 4)
-  );
+  const rawWords = game.name
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 3);
   const compactName = game.name.toLowerCase().replace(/[^a-z0-9]+/g, '');
-  if (compactName.length >= 4) tokenSet.add(compactName);
-  if (game.nexusDomain && game.nexusDomain.length >= 4) tokenSet.add(game.nexusDomain.toLowerCase());
+  const exactCompactCandidates = new Set<string>();
+  if (compactName.length >= 4) exactCompactCandidates.add(compactName);
+  if (game.nexusDomain && game.nexusDomain.length >= 4) {
+    exactCompactCandidates.add(game.nexusDomain.toLowerCase());
+  }
   const firstModSeg = (game.modSubdir || '').replace(/\\/g, '/').split('/')[0]?.toLowerCase() || '';
   if (game.engine === 'unreal' && firstModSeg && firstModSeg !== 'content' && firstModSeg.length >= 2) {
-    tokenSet.add(firstModSeg);
+    exactCompactCandidates.add(firstModSeg);
   }
-  const gameNameTokens = Array.from(tokenSet);
   const matchesGameFolder = (folderName: string) => {
     const compact = folderName.toLowerCase().replace(/[^a-z0-9]+/g, '');
-    return gameNameTokens.some((tok) => compact.includes(tok) || (tok.length >= 5 && tok.includes(compact) && compact.length >= 4));
+    if (!compact || compact.length < 2) return false;
+    for (const cand of exactCompactCandidates) {
+      if (compact === cand || (cand.length >= 5 && compact.includes(cand)) || (compact.length >= 5 && cand.includes(compact))) {
+        return true;
+      }
+    }
+    if (rawWords.length >= 2) {
+      return rawWords.every((w) => compact.includes(w));
+    }
+    return false;
   };
+
+  const hasMatchRules = exactCompactCandidates.size > 0 || rawWords.length >= 2;
 
   // 4. %APPDATA% (Roaming): Stardew Valley SMAPI-latest.txt / NullPlayer_*.txt, Balatro Lovely, etc.
   const appDataRoaming = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
@@ -933,7 +944,7 @@ export function discoverCrashLogsForGame(game: GameConfig, userDataDir?: string)
   if (/2379780|balatro/.test(gameSig)) {
     scanDirLogs(path.join(appDataRoaming, 'Balatro', 'Mods', 'lovely', 'log'), 'AppData/Balatro/lovely', 2);
   }
-  if (fs.existsSync(appDataRoaming) && gameNameTokens.length > 0) {
+  if (fs.existsSync(appDataRoaming) && hasMatchRules) {
     try {
       for (const entry of fs.readdirSync(appDataRoaming, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
@@ -954,7 +965,7 @@ export function discoverCrashLogsForGame(game: GameConfig, userDataDir?: string)
   if (/1086940|baldur|bg3/.test(gameSig)) {
     scanDirLogs(path.join(appDataLocal, 'Larian Studios', "Baldur's Gate 3"), "LocalAppData/Baldur's Gate 3", 3);
   }
-  if (fs.existsSync(appDataLocal) && gameNameTokens.length > 0) {
+  if (fs.existsSync(appDataLocal) && hasMatchRules) {
     try {
       for (const entry of fs.readdirSync(appDataLocal, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
@@ -969,7 +980,7 @@ export function discoverCrashLogsForGame(game: GameConfig, userDataDir?: string)
 
   // 6. Documents/My Games/<GameName> (SKSE, F4SE, SFSE, tModLoader...)
   const myGamesRoot = path.join(home, 'Documents', 'My Games');
-  if (fs.existsSync(myGamesRoot) && gameNameTokens.length > 0) {
+  if (fs.existsSync(myGamesRoot) && hasMatchRules) {
     try {
       for (const entry of fs.readdirSync(myGamesRoot, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
@@ -984,7 +995,7 @@ export function discoverCrashLogsForGame(game: GameConfig, userDataDir?: string)
 
   // 7. AppData/LocalLow (Unity Player.log / Player-prev.log / Crashes)
   const localLow = path.join(home, 'AppData', 'LocalLow');
-  if (fs.existsSync(localLow) && gameNameTokens.length > 0) {
+  if (fs.existsSync(localLow) && hasMatchRules) {
     try {
       for (const vendor of fs.readdirSync(localLow, { withFileTypes: true })) {
         if (!vendor.isDirectory()) continue;

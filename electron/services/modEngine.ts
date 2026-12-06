@@ -4035,7 +4035,8 @@ export class ModEngine {
     const isConsoleExe = !isScript && isWindowsConsoleSubsystemExe(exeAbs);
     const workDir = path.dirname(exeAbs) || game.installPath;
     const launchedAt = Date.now();
-    if (isScript && [exeAbs, ...args].some(arg => /["%&|<>^!\r\n]/.test(arg))) {
+    const hasCmdMeta = [exeAbs, workDir, ...args].some((arg) => /["%&|<>^!\r\n]/.test(arg));
+    if (isScript && hasCmdMeta) {
       throw new Error('启动脚本路径或参数包含命令解释器特殊字符，请改用游戏的可执行文件。');
     }
     const child = isScript
@@ -4046,39 +4047,63 @@ export class ModEngine {
           windowsHide: false,
           stdio: 'ignore',
         })
-      : isConsoleExe
-        ? // Windows Console-subsystem loaders (SMAPI, tModLoader, ModEngine 2, etc.) require a real
-          // interactive console buffer (not libuv's DETACHED_PROCESS / NUL std handles, which crashes .NET Console.Title
-          // with IOException 0x80070006!). Start-Process -PassThru -Wait allocates a real Windows console AND preserves ExitCode.
+      : isConsoleExe && !hasCmdMeta
+        ? // Fast (~100ms) real Windows console launch for CUI loaders (SMAPI, tModLoader, ModEngine 2, etc.):
+          // avoids libuv DETACHED_PROCESS / NUL std handles that crash .NET Console.Title (0x80070006) AND propagates exact exit code.
           spawn(
-            'powershell.exe',
+            'cmd.exe',
             [
-              '-NoProfile',
-              '-NonInteractive',
-              '-WindowStyle',
-              'Hidden',
-              '-Command',
-              "$exe = $env:STAR_LAUNCH_EXE; $cwd = $env:STAR_LAUNCH_CWD; if ($env:STAR_LAUNCH_ARGS_JSON) { [string[]]$argList = ConvertFrom-Json $env:STAR_LAUNCH_ARGS_JSON; $p = Start-Process -FilePath $exe -ArgumentList $argList -WorkingDirectory $cwd -PassThru -Wait } else { $p = Start-Process -FilePath $exe -WorkingDirectory $cwd -PassThru -Wait }; if ($null -eq $p) { exit 1 }; exit $p.ExitCode",
+              '/d',
+              '/v:on',
+              '/s',
+              '/c',
+              '"start "" /D "' +
+                workDir +
+                '" /WAIT "' +
+                exeAbs +
+                '"' +
+                (args.length > 0 ? ' ' + args.map((a) => '"' + a + '"').join(' ') : '') +
+                ' & exit !ERRORLEVEL!"',
             ],
             {
+              windowsVerbatimArguments: true,
               cwd: workDir,
               detached: false,
               windowsHide: true,
               stdio: 'ignore',
-              env: {
-                ...process.env,
-                STAR_LAUNCH_EXE: exeAbs,
-                STAR_LAUNCH_CWD: workDir,
-                STAR_LAUNCH_ARGS_JSON: args.length > 0 ? JSON.stringify(args) : '',
-              },
             }
           )
-        : spawn(exeAbs, args, {
-            cwd: workDir,
-            detached: false,
-            windowsHide: false,
-            stdio: 'ignore',
-          });
+        : isConsoleExe
+          ? // Metacharacter-safe fallback (e.g. paths containing '&' like "Mount & Blade II") via PowerShell env vars
+            spawn(
+              'powershell.exe',
+              [
+                '-NoProfile',
+                '-NonInteractive',
+                '-WindowStyle',
+                'Hidden',
+                '-Command',
+                "$exe = $env:STAR_LAUNCH_EXE; $cwd = $env:STAR_LAUNCH_CWD; if ($env:STAR_LAUNCH_ARGS_JSON) { [string[]]$argList = ConvertFrom-Json $env:STAR_LAUNCH_ARGS_JSON; $p = Start-Process -FilePath $exe -ArgumentList $argList -WorkingDirectory $cwd -PassThru -Wait } else { $p = Start-Process -FilePath $exe -WorkingDirectory $cwd -PassThru -Wait }; if ($null -eq $p) { exit 1 }; exit $p.ExitCode",
+              ],
+              {
+                cwd: workDir,
+                detached: false,
+                windowsHide: true,
+                stdio: 'ignore',
+                env: {
+                  ...process.env,
+                  STAR_LAUNCH_EXE: exeAbs,
+                  STAR_LAUNCH_CWD: workDir,
+                  STAR_LAUNCH_ARGS_JSON: args.length > 0 ? JSON.stringify(args) : '',
+                },
+              }
+            )
+          : spawn(exeAbs, args, {
+              cwd: workDir,
+              detached: false,
+              windowsHide: false,
+              stdio: 'ignore',
+            });
 
     await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
     const processIds = this.runningGames.get(gameId) ?? new Set<number>();
