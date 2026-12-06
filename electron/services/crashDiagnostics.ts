@@ -514,9 +514,16 @@ export function runLaunchPreflight(
     items.push({
       id: 'mods-missing-deps',
       category: 'mods',
-      title: `缺少或未启用 ${depIssues.length} 项前置依赖`,
+      title: `存在 ${depIssues.length} 项前置依赖缺失、未启用或版本过低`,
       status: 'fail',
-      detail: `涉及前置：${depIssues.slice(0, 4).map((d) => d.depFullName).join('、')}`,
+      detail: `涉及前置：${depIssues
+        .slice(0, 4)
+        .map((d) =>
+          d.status === 'outdated' && d.requiredVersion
+            ? `${d.depFullName} (需 v${d.requiredVersion})`
+            : d.depFullName
+        )
+        .join('、')}`,
       recommendation: '缺少前置依赖是 Mod 启动崩溃的头号原因，点击立即自动补齐。',
       fixAction: 'resolve-deps',
     });

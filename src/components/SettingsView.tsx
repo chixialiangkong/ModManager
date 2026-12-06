@@ -337,7 +337,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           <div>
             <label className="block text-[12px] font-semibold text-[#52525B] mb-1.5">
-              Mod 暂存仓库目录（Staging Root）
+              新安装 Mod 的暂存目录（已安装的 Mod 保留在原仓库）
             </label>
             <div className="flex items-center gap-2">
               <input

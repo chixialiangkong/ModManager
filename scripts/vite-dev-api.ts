@@ -145,7 +145,7 @@ export function starDevApiPlugin(): Plugin {
               result = eng.createSandboxForGame(args[0] as string);
               break;
             case 'launchGame':
-              result = eng.launchGame(args[0] as string);
+              result = await eng.launchGame(args[0] as string);
               break;
             case 'checkFrameworksForGame':
               result = eng.checkFrameworksForGame(args[0] as string);

@@ -1,3 +1,4 @@
+import { applyFile, checkPluginFile, checkRelative, checkSavePath, inside, matchesLegacyFile, prepareDeployment, restoreFiles, type DeploymentRoots, type PlanFile } from './deployment';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -122,6 +123,8 @@ interface PersistedState {
   games: GameConfig[];
   modsByGame: Record<string, InstalledMod[]>;
   deployedByGame: Record<string, DeployedFileRecord[]>;
+  deploymentRoots?: Record<string, DeploymentRoots>;
+  modStagingRoots?: Record<string, string>;
   bisectByGame?: Record<string, BisectSession>;
   settings: AppSettings;
   logs: ActivityLogEntry[];
@@ -140,7 +143,8 @@ function uid(prefix: string): string {
 }
 
 function sanitizeSegment(name: string): string {
-  return name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/\s+/g, '_').slice(0, 64) || 'mod';
+  const cleaned = name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/\s+/g, '_').slice(0, 64).replace(/[. ]+$/, '');
+  return !cleaned || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(cleaned) ? 'mod_' + cleaned : cleaned;
 }
 
 function walkFiles(dir: string, baseDir = dir): string[] {
@@ -148,6 +152,7 @@ function walkFiles(dir: string, baseDir = dir): string[] {
   if (!fs.existsSync(dir)) return results;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) throw new Error(`安装内容包含链接：${entry.name}`);
     if (entry.isDirectory()) {
       results.push(...walkFiles(full, baseDir));
     } else if (entry.isFile()) {
@@ -218,6 +223,7 @@ function dirSizeBytes(dir: string): number {
 function copyDirRecursive(src: string, dest: string): void {
   fs.mkdirSync(dest, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) throw new Error(`安装内容包含链接：${entry.name}`);
     const srcPath = path.join(src, entry.name);
     const destPath = path.join(dest, entry.name);
     if (entry.isDirectory()) {
@@ -225,23 +231,6 @@ function copyDirRecursive(src: string, dest: string): void {
     } else if (entry.isFile()) {
       fs.copyFileSync(srcPath, destPath);
     }
-  }
-}
-
-function removeEmptyParentDirs(startDir: string, stopAtDir: string): void {
-  let cur = path.resolve(startDir);
-  const stop = path.resolve(stopAtDir);
-  while (cur.length > stop.length && cur.toLowerCase().startsWith(stop.toLowerCase())) {
-    try {
-      if (fs.existsSync(cur) && fs.readdirSync(cur).length === 0) {
-        fs.rmdirSync(cur);
-      } else {
-        break;
-      }
-    } catch {
-      break;
-    }
-    cur = path.dirname(cur);
   }
 }
 
@@ -347,16 +336,17 @@ export class ModEngine {
   private tasks = new Map<string, DownloadTask>();
   private activeDownloads = new Map<string, AbortController>();
   private retryJobs = new Map<string, () => Promise<InstalledMod | null>>();
+  private runningGames = new Map<string, Set<number>>();
   private pendingInstalls = new Map<string, PendingInstallContext>();
 
   constructor(userDataDir: string, isElectron: boolean, hooks: ModEngineHooks = {}) {
-    this.userDataDir = userDataDir;
+    fs.mkdirSync(userDataDir, { recursive: true });
+    this.userDataDir = fs.realpathSync(userDataDir);
     this.isElectron = isElectron;
     this.hooks = hooks;
-    fs.mkdirSync(userDataDir, { recursive: true });
-    this.stateFile = path.join(userDataDir, 'star-modmanager-state.json');
-    this.translator = new TranslatorService(userDataDir);
-    this.online = new OnlineSourcesService(userDataDir, this.translator);
+    this.stateFile = path.join(this.userDataDir, 'star-modmanager-state.json');
+    this.translator = new TranslatorService(this.userDataDir);
+    this.online = new OnlineSourcesService(this.userDataDir, this.translator);
     this.state = this.loadState();
     fs.mkdirSync(this.state.settings.stagingRoot, { recursive: true });
     setCloudflarePreferredConfig(
@@ -498,12 +488,17 @@ export class ModEngine {
               }
             }
           }
+          for (const g of parsed.games) {
+            const session = parsed.bisectByGame?.[g.id];
+            if (session && !session.profileId) { session.profileId = g.activeProfileId; migrated = true; }
+          }
           if (migrated) this.saveState(parsed);
           return parsed;
         }
-      } catch {
-        // Fallback to default
+      } catch (error) {
+        throw new Error(`无法读取管理器状态，原文件已保留：${this.stateFile}（${error}）`);
       }
+      throw new Error(`管理器状态格式异常，原文件已保留：${this.stateFile}`);
     }
     const fresh = this.createDefaultState();
     this.saveState(fresh);
@@ -585,11 +580,14 @@ export class ModEngine {
   }
 
   private getModStagingDir(gameId: string, modId: string): string {
-    return path.join(this.state.settings.stagingRoot, gameId, modId);
+    return inside(this.state.modStagingRoots?.[modId] ?? this.state.settings.stagingRoot, gameId + '/' + modId);
   }
 
   private getBackupDir(gameId: string): string {
-    return path.join(this.state.settings.stagingRoot, '_backups', gameId);
+    const base = fs.existsSync(this.state.settings.stagingRoot)
+      ? fs.realpathSync(this.state.settings.stagingRoot)
+      : path.resolve(this.state.settings.stagingRoot);
+    return path.join(base, '_backups', gameId);
   }
 
   // ==================== Game CRUD ====================
@@ -688,6 +686,7 @@ export class ModEngine {
       );
 
       if (existing) {
+        this.beforePathChange(existing, item.installPath);
         existing.installPath = item.installPath;
         existing.executablePath = item.executablePath || existing.executablePath;
         existing.engine = item.engine;
@@ -738,8 +737,31 @@ export class ModEngine {
     return inspectCustomGameFolder(folderPath);
   }
 
+  private legacyRootMatches(gameId: string, root: string): boolean {
+    const mods = new Map((this.state.modsByGame[gameId] ?? []).map(mod => [mod.id, mod]));
+    return (this.state.deployedByGame[gameId] ?? []).some(rec => {
+      const mod = mods.get(rec.modId);
+      const rel = mod?.files.find(file => resolveModFileTargetPath(mod, file).toLowerCase() === rec.relativePath.toLowerCase());
+      return Boolean(rel && matchesLegacyFile(root, rec, inside(this.getModStagingDir(gameId, rec.modId), 'files/' + rel)));
+    });
+  }
+
+  private beforePathChange(game: GameConfig, next: string) {
+    if (path.resolve(game.installPath).toLowerCase() === path.resolve(next).toLowerCase()) return;
+    if (this.state.deployedByGame[game.id]?.length) {
+      if (!this.state.deploymentRoots?.[game.id] && !this.legacyRootMatches(game.id, game.installPath) &&
+          this.legacyRootMatches(game.id, next)) {
+        (this.state.deploymentRoots ??= {})[game.id] = { game: fs.realpathSync(next), backups: this.getBackupDir(game.id) };
+      }
+      this.purgeGame(game.id);
+    }
+    game.hasPendingChanges = this.getActiveProfile(game).enabledModIds.length > 0;
+  }
+
   updateGame(gameId: string, patch: Partial<GameConfig>): GameConfig {
     const game = this.getGameOrThrow(gameId);
+    if (patch.modSubdir !== undefined) checkRelative(patch.modSubdir, true);
+    if (patch.installPath !== undefined) this.beforePathChange(game, patch.installPath);
     Object.assign(game, {
       ...patch,
       id: game.id,
@@ -752,17 +774,21 @@ export class ModEngine {
 
   deleteGame(gameId: string): void {
     const game = this.getGameOrThrow(gameId);
-    try {
-      if (game.installPath && fs.existsSync(game.installPath)) {
-        this.purgeGame(gameId);
+    if (this.state.deployedByGame[gameId]?.length) this.purgeGame(gameId);
+    const oldMods = this.state.modsByGame[gameId] ?? [];
+    for (const mod of oldMods) {
+      const modDir = this.getModStagingDir(gameId, mod.id);
+      if (fs.existsSync(modDir)) {
+        fs.rmSync(modDir, { recursive: true, force: true });
       }
-    } catch {
-      // ignore
+      if (this.state.modStagingRoots) delete this.state.modStagingRoots[mod.id];
     }
     this.state.games = this.state.games.filter((g) => g.id !== gameId);
     delete this.state.modsByGame[gameId];
     delete this.state.deployedByGame[gameId];
-    const stagingGameDir = path.join(this.state.settings.stagingRoot, gameId);
+    if (this.state.deploymentRoots) delete this.state.deploymentRoots[gameId];
+    if (this.state.bisectByGame) delete this.state.bisectByGame[gameId];
+    const stagingGameDir = inside(this.state.settings.stagingRoot, gameId);
     if (fs.existsSync(stagingGameDir)) {
       fs.rmSync(stagingGameDir, { recursive: true, force: true });
     }
@@ -1518,6 +1544,13 @@ export class ModEngine {
           continue;
         }
 
+        // Skip completely empty folders (e.g. leftover empty directories after uninstall/purge)
+        try {
+          if (fs.readdirSync(full).length === 0) continue;
+        } catch {
+          continue;
+        }
+
         registerTokens(entry.name, relLabel);
 
         // 1. SMAPI / Thunderstore manifest.json
@@ -1969,19 +2002,27 @@ export class ModEngine {
     let enabledCount = 0;
     let installedCount = 0;
     const failed: string[] = [];
-    const handledMissing = new Set<string>();
 
+    // Deduplicate missing/outdated dependencies by package fullName, keeping the HIGHEST required version!
+    const toDownload = new Map<string, (typeof issues)[number]>();
     for (const issue of issues) {
       if (issue.status === 'disabled' && issue.existingModId) {
         this.toggleMod(gameId, issue.existingModId, true);
         enabledCount++;
         continue;
       }
-
       const key = issue.depFullName.toLowerCase();
-      if (handledMissing.has(key)) continue;
-      handledMissing.add(key);
+      const prev = toDownload.get(key);
+      if (
+        !prev ||
+        (issue.requiredVersion &&
+          (!prev.requiredVersion || compareVersions(issue.requiredVersion, prev.requiredVersion) > 0))
+      ) {
+        toDownload.set(key, issue);
+      }
+    }
 
+    for (const issue of toDownload.values()) {
       try {
         const match = await this.online.findThunderstorePackageByDep(
           game.thunderstoreCommunity || '',
@@ -1992,12 +2033,14 @@ export class ModEngine {
           continue;
         }
         const isBepInEx = /bepinexpack/i.test(match.item.fullName);
-        await this.installOnlineMod(gameId, match.item, {
+        const installed = await this.installOnlineMod(gameId, { ...match.item, versions: [match.version] }, {
           versionNumber: match.version.versionNumber,
           installDependencies: false,
           forceTargetSubdir: isBepInEx ? '' : undefined,
           isFramework: isBepInEx,
         });
+        if (!installed) { failed.push(issue.depString); continue; }
+        if (!profile.enabledModIds.includes(installed.id)) this.toggleMod(gameId, installed.id, true);
         installedCount++;
       } catch {
         failed.push(issue.depString);
@@ -2103,6 +2146,7 @@ export class ModEngine {
     const mod = mods.find((m) => m.id === modId);
     if (!mod) throw new Error('未找到指定 Mod');
 
+    if (targetSubdir) { checkRelative(targetSubdir); checkSavePath(targetSubdir); }
     mod.targetSubdirOverride = targetSubdir === null ? null : cleanSubdir(targetSubdir);
     mod.updatedAt = new Date().toISOString();
     game.hasPendingChanges = true;
@@ -2192,7 +2236,9 @@ export class ModEngine {
 
   createSandboxForGame(gameId: string): { installPath: string; executablePath: string } {
     const game = this.getGameOrThrow(gameId);
-    const sandboxDir = path.join(this.userDataDir, 'sandbox-games', sanitizeSegment(game.name));
+    const sandboxDir = path.join(this.userDataDir, 'sandbox-games', game.id);
+    this.beforePathChange(game, sandboxDir);
+    checkRelative(game.modSubdir, true);
     fs.mkdirSync(sandboxDir, { recursive: true });
 
     const targetSub = game.modSubdir ? path.join(sandboxDir, game.modSubdir) : sandboxDir;
@@ -2210,7 +2256,7 @@ export class ModEngine {
     const launcherBat = path.join(sandboxDir, 'Launch_Sandbox.bat');
     fs.writeFileSync(
       launcherBat,
-      `@echo off\r\necho ==========================================\r\necho  Star_Modmanager Sandbox: ${game.name}\r\necho  Active Mod Files:\r\necho ==========================================\r\ndir /s /b "${sandboxDir}"\r\npause\r\n`,
+      `@echo off\r\necho ==========================================\r\necho  Star_Modmanager Sandbox\r\necho  Active Mod Files:\r\necho ==========================================\r\ndir /s /b "%~dp0"\r\npause\r\n`,
       'utf-8'
     );
 
@@ -2248,6 +2294,8 @@ export class ModEngine {
     autoBaseSubdir: string;
     autoRouteNote?: string;
   } {
+    checkRelative(game.modSubdir, true);
+    for (const rel of walkFiles(rawDir)) { inside(rawDir, rel); checkSavePath(rel); }
     fs.mkdirSync(finalDir, { recursive: true });
 
     const engineRoots = new Set([
@@ -2255,6 +2303,8 @@ export class ModEngine {
       'plugins',
       'patchers',
       'monomod',
+      'core',
+      'ue4ss',
       'config',
       'data',
       'content',
@@ -2400,7 +2450,7 @@ export class ModEngine {
       };
     }
 
-    if (forceRootLayout) {
+    if (forceRootLayout && !manifest?.UniqueID) {
       for (const entry of topEntries) {
         const lower = entry.name.toLowerCase();
         if (lower === 'manifest.json' || lower === 'icon.png' || lower === 'readme.md' || lower === 'changelog.md') {
@@ -2529,7 +2579,9 @@ export class ModEngine {
         }
       }
     } else if (game.engine === 'unreal') {
+      const projectBin = unrealProjectPrefix && `${unrealProjectPrefix}/Binaries/Win64`;
       const detectedBin64 =
+        (projectBin && game.installPath && fs.existsSync(path.join(game.installPath, projectBin)) && projectBin) ||
         (game.installPath && findSubdirMatching(game.installPath, 'binaries/win64', 4)) ||
         (unrealProjectPrefix ? `${unrealProjectPrefix}/Binaries/Win64` : 'Binaries/Win64');
       const hasUe4ssCore = allRelFiles.some((f) =>
@@ -2538,27 +2590,34 @@ export class ModEngine {
       const hasUe4ssLua = allRelFiles.some((f) => /(^|\/)scripts\/main\.lua$/i.test(f));
       const hasPak = allRelFiles.some((f) => /\.(pak|ucas|utoc)$/i.test(f));
 
+      const ueMods = fs.existsSync(path.join(game.installPath, detectedBin64, 'ue4ss', 'Mods'))
+        ? `${detectedBin64}/ue4ss/Mods` : `${detectedBin64}/Mods`;
       if (unrealProjectPrefix && topLower.has(unrealProjectPrefix.toLowerCase())) {
         copyDirRecursive(workDir, finalDir);
         autoBaseSubdir = '';
         autoRouteNote = `自动识别完整虚幻工程目录 (${unrealProjectPrefix}/) → /游戏根目录`;
-      } else if (hasUe4ssCore && !topLower.has('binaries')) {
+      } else if ((hasUe4ssCore || topLower.has('ue4ss')) && !topLower.has('binaries')) {
         const target = path.join(finalDir, detectedBin64);
         copyDirRecursive(workDir, target);
         autoBaseSubdir = detectedBin64;
         autoRouteNote = `自动识别 UE4SS 核心注入器 → /${detectedBin64}`;
-      } else if (hasUe4ssLua && !topLower.has('binaries') && !topLower.has('mods')) {
-        const luaSubdir = `${detectedBin64}/Mods/${sanitizeSegment(unwrappedFolderName || modSafeName)}`;
+      } else if (hasUe4ssLua && topLower.has('mods')) {
+        copyDirRecursive(path.join(workDir, 'Mods'), path.join(finalDir, ueMods));
+        autoBaseSubdir = ueMods;
+      } else if (hasUe4ssLua && !topLower.has('binaries')) {
+        const luaSubdir = `${ueMods}/${sanitizeSegment(unwrappedFolderName || modSafeName)}`;
         const target = path.join(finalDir, luaSubdir);
         copyDirRecursive(workDir, target);
-        autoBaseSubdir = `${detectedBin64}/Mods`;
+        autoBaseSubdir = ueMods;
         autoRouteNote = `自动识别 UE4SS Lua 模组 → /${luaSubdir}`;
       } else if (hasPak && !topLower.has('content')) {
         const target = modSubdir ? path.join(finalDir, modSubdir) : finalDir;
         fs.mkdirSync(target, { recursive: true });
         for (const rel of allRelFiles) {
           if (/\.(pak|ucas|utoc)$/i.test(rel)) {
-            fs.copyFileSync(path.join(workDir, rel), path.join(target, path.basename(rel)));
+            const dest = path.join(target, path.basename(rel));
+            if (fs.existsSync(dest)) throw new Error(`安装包包含同名资源，请选择单一变体：${rel}`);
+            fs.copyFileSync(path.join(workDir, rel), dest);
           }
         }
         autoRouteNote = `自动识别虚幻 Pak 资源 → /${modSubdir || '游戏根目录'}`;
@@ -2725,10 +2784,12 @@ export class ModEngine {
     metaOverride?: Partial<InstalledMod>,
     cleanupArchivePath?: string
   ): Promise<InstalledMod> {
+    if (metaOverride?.targetSubdirOverride) { checkRelative(metaOverride.targetSubdirOverride); checkSavePath(metaOverride.targetSubdirOverride); }
     const forceRoot =
       metaOverride?.isFramework === true ||
       (metaOverride?.targetSubdirOverride !== undefined && metaOverride?.targetSubdirOverride !== null);
 
+    if (!this.state.games.includes(game)) throw new Error('游戏已从库中移除，已取消本次安装。');
     const { manifest, iconDataUrl, autoBaseSubdir, autoRouteNote } = this.normalizeStagedLayout(
       sourceDirToNormalize,
       filesDir,
@@ -2743,6 +2804,8 @@ export class ModEngine {
     if (fs.existsSync(assembledDir)) fs.rmSync(assembledDir, { recursive: true, force: true });
 
     const files = walkFiles(filesDir);
+    if (!files.length) throw new Error('安装包没有可部署的文件。');
+    for (const rel of files) checkSavePath(rel);
     const sizeBytes = dirSizeBytes(filesDir);
     const now = new Date().toISOString();
 
@@ -2761,7 +2824,7 @@ export class ModEngine {
       nexusDomain: metaOverride?.nexusDomain,
       iconUrl: metaOverride?.iconUrl || iconDataUrl,
       categories: metaOverride?.categories?.length ? metaOverride.categories : ['本地导入'],
-      dependencies: metaOverride?.dependencies ?? manifest?.dependencies ?? [],
+      dependencies: [...new Set([...(metaOverride?.dependencies ?? []), ...(Array.isArray(manifest?.dependencies) ? manifest.dependencies.filter(d => typeof d === 'string') : [])])],
       nexusRequirements: metaOverride?.nexusRequirements,
       files,
       autoBaseSubdir,
@@ -2777,18 +2840,18 @@ export class ModEngine {
     const existingIdx = list.findIndex(
       (m) =>
         (mod.sourceId && m.sourceId === mod.sourceId) ||
-        (mod.fullName && m.fullName?.toLowerCase() === mod.fullName.toLowerCase() && mod.source === m.source)
+        (mod.fullName &&
+          m.fullName?.toLowerCase() === mod.fullName.toLowerCase() &&
+          (mod.source === m.source || m.source === 'local' || mod.fullName.includes('-')))
     );
 
+    const replaced = list[existingIdx];
     if (existingIdx >= 0) {
       const old = list[existingIdx];
       if (mod.targetSubdirOverride === null && old.targetSubdirOverride !== undefined) {
         mod.targetSubdirOverride = old.targetSubdirOverride;
       }
-      const oldDir = this.getModStagingDir(game.id, old.id);
-      if (fs.existsSync(oldDir)) {
-        fs.rmSync(oldDir, { recursive: true, force: true });
-      }
+      // Keep the previous staging files while existing deployments may still link to them.
       list.splice(existingIdx, 1, mod);
       for (const p of game.profiles) {
         p.enabledModIds = p.enabledModIds.map((id) => (id === old.id ? mod.id : id));
@@ -2814,10 +2877,13 @@ export class ModEngine {
       autoRouteNote ? `${autoRouteNote}（${files.length} 个文件）` : `包含 ${files.length} 个文件`
     );
 
+    // Commit the install before deployment. A failed deployment remains retryable.
+    this.emitState();
     if (this.state.settings.autoDeployOnInstall && game.installPath && fs.existsSync(game.installPath)) {
       await this.deployGame(game.id);
-    } else {
-      this.emitState();
+    }
+    if (replaced && !(this.state.deployedByGame[game.id] ?? []).some(r => r.modId === replaced.id)) {
+      fs.rmSync(this.getModStagingDir(game.id, replaced.id), { recursive: true, force: true });
     }
 
     if (this.state.settings.autoDeleteDownloadedArchive !== false) {
@@ -2843,10 +2909,17 @@ export class ModEngine {
     const stat = fs.statSync(sourcePath);
     const baseName = path.basename(sourcePath, path.extname(sourcePath));
     const modId = uid('mod');
+    (this.state.modStagingRoots ??= {})[modId] = this.state.settings.stagingRoot;
     const modStagingRoot = this.getModStagingDir(gameId, modId);
     const rawExtractDir = path.join(modStagingRoot, '_raw');
     const filesDir = path.join(modStagingRoot, 'files');
 
+    if (stat.isDirectory()) {
+      const relative = path.relative(fs.realpathSync(sourcePath), modStagingRoot);
+      if (!relative || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative))) {
+        throw new Error('请选择具体的 Mod 文件夹，不能导入包含暂存仓库的目录。');
+      }
+    }
     fs.mkdirSync(rawExtractDir, { recursive: true });
 
     try {
@@ -2908,7 +2981,7 @@ export class ModEngine {
         internalOptions?.cleanupArchivePath
       );
     } catch (err) {
-      if (fs.existsSync(modStagingRoot)) {
+      if (!this.state.modsByGame[gameId]?.some(m => m.id === modId) && fs.existsSync(modStagingRoot)) {
         fs.rmSync(modStagingRoot, { recursive: true, force: true });
       }
       throw err;
@@ -2938,6 +3011,8 @@ export class ModEngine {
     };
 
     for (const m of mappings) {
+      if (m.source) inside(fomodRootDir, m.source);
+      if (m.destination) checkRelative(m.destination.replace(/[\\/]$/, ''));
       const absSrc = resolveCaseInsensitive(fomodRootDir, m.source);
       if (!absSrc || !fs.existsSync(absSrc)) continue;
       const destRel = cleanSubdir(m.destination);
@@ -3016,7 +3091,7 @@ export class ModEngine {
         for (const group of ctx.inspection.groups ?? []) {
           for (const opt of group.options) {
             if (selectedSet.has(opt.id) && opt.variantDir) {
-              const srcVariant = path.join(workDir, opt.variantDir);
+              const srcVariant = inside(workDir, opt.variantDir);
               if (fs.existsSync(srcVariant)) {
                 copyDirRecursive(srcVariant, assembledDir);
               }
@@ -3040,7 +3115,7 @@ export class ModEngine {
         ctx.cleanupArchivePath
       );
     } catch (err) {
-      if (fs.existsSync(ctx.modStagingRoot)) {
+      if (!this.state.modsByGame[game.id]?.some(m => m.id === ctx.modId) && fs.existsSync(ctx.modStagingRoot)) {
         fs.rmSync(ctx.modStagingRoot, { recursive: true, force: true });
       }
       throw err;
@@ -3199,7 +3274,7 @@ export class ModEngine {
       const dlCacheDir = path.join(this.userDataDir, 'downloads');
       const urlExtMatch = (downloadUrl.split('?')[0] || '').match(/\.(zip|7z|rar|tar\.gz|tgz)$/i);
       const archiveExt = urlExtMatch ? `.${urlExtMatch[1].toLowerCase()}` : '.zip';
-      const safeFile = `${sanitizeSegment(item.fullName || modName)}_${sanitizeSegment(versionNum)}${archiveExt}`;
+      const safeFile = `${taskId}${archiveExt}`;
       const destZip = path.join(dlCacheDir, safeFile);
 
       const dlResult = await downloadFileAccelerated({
@@ -3290,37 +3365,26 @@ export class ModEngine {
       if (
         options.installDependencies &&
         item.source === 'thunderstore' &&
-        deps.length > 0
+        installed.dependencies.length > 0
       ) {
-        const installedNames = new Set(
-          (this.state.modsByGame[gameId] ?? []).map((m) => (m.fullName || m.name).toLowerCase())
-        );
-
-        for (const depStr of deps.slice(0, 6)) {
-          const parts = depStr.split('-');
-          if (parts.length < 3) continue;
-          const depFullName = parts.slice(0, -1).join('-').toLowerCase();
-          if (installedNames.has(depFullName)) continue;
-
-          try {
-            const depMatch = await this.online.findThunderstorePackageByDep(
-              game.thunderstoreCommunity || '',
-              depStr
-            );
-            if (depMatch) {
-              const depIsFramework = /bepinexpack/i.test(depMatch.item.fullName);
-              await this.installOnlineMod(gameId, depMatch.item, {
-                versionNumber: depMatch.version.versionNumber,
-                installDependencies: false,
-                forceTargetSubdir: depIsFramework ? '' : undefined,
-                isFramework: depIsFramework,
-              });
-              installedNames.add(depFullName);
-            }
-          } catch {
-            this.addLog('warn', `前置依赖 ${depStr} 自动安装跳过`, '可在已安装页点击“一键补齐前置”重试');
+        const enabledProfile = this.getActiveProfile(game);
+        const issues = computeDependencyIssues(this.state.modsByGame[gameId] ?? [], enabledProfile)
+          .filter(issue => issue.modId === installed.id);
+        for (const issue of issues) {
+          if (issue.status === 'disabled' && issue.existingModId) {
+            this.toggleMod(gameId, issue.existingModId, true);
+            continue;
           }
+          const dep = await this.online.findThunderstorePackageByDep(game.thunderstoreCommunity || '', issue.depString);
+          if (!dep) throw new Error(`模组已入库，未找到前置：${issue.depString}`);
+          const framework = /bepinexpack/i.test(dep.item.fullName);
+          const depMod = await this.installOnlineMod(gameId, { ...dep.item, versions: [dep.version] }, {
+            versionNumber: dep.version.versionNumber, installDependencies: true,
+            isFramework: framework, forceTargetSubdir: framework ? '' : undefined,
+          });
+          if (depMod && !enabledProfile.enabledModIds.includes(depMod.id)) this.toggleMod(gameId, depMod.id, true);
         }
+        if (this.state.settings.autoDeployOnInstall && game.hasPendingChanges && game.installPath) await this.deployGame(gameId);
       }
 
       this.retryJobs.delete(taskId);
@@ -3329,7 +3393,8 @@ export class ModEngine {
       task.canRetry = false;
       task.error = undefined;
       task.errorHint = undefined;
-      task.message = `一键安装完成 · ${dlResult.threadsUsed} 线程 (${avgMBps} MB/s)`;
+      const count = (this.state.deployedByGame[gameId] ?? []).filter(r => r.modId === installed.id).length;
+      task.message = count ? `已入库并部署 ${count} 个文件` : '已入库，当前无生效的部署文件';
       this.emitTask(task);
       return installed;
     } catch (err) {
@@ -3489,6 +3554,7 @@ export class ModEngine {
   ): Promise<{ removedNames: string[]; syncedGameDir: boolean }> {
     const game = this.getGameOrThrow(gameId);
     const idSet = new Set(modIds);
+    if (this.runningGames.get(gameId)?.size) throw new Error('请先退出游戏再卸载模组。');
     const mods = this.state.modsByGame[gameId] ?? [];
     const targets = mods.filter((m) => idSet.has(m.id));
     if (targets.length === 0) {
@@ -3499,13 +3565,6 @@ export class ModEngine {
     for (const p of game.profiles) {
       p.enabledModIds = p.enabledModIds.filter((id) => !idSet.has(id));
       p.loadOrder = p.loadOrder.filter((id) => !idSet.has(id));
-    }
-
-    for (const target of targets) {
-      const stagingDir = this.getModStagingDir(gameId, target.id);
-      if (fs.existsSync(stagingDir)) {
-        fs.rmSync(stagingDir, { recursive: true, force: true });
-      }
     }
 
     const removedNames = targets.map((t) => t.name);
@@ -3521,6 +3580,7 @@ export class ModEngine {
     // Immediately clean deployed files from the game directory & restore vanilla backups!
     let syncedGameDir = false;
     const hadDeployed = (this.state.deployedByGame[gameId]?.length ?? 0) > 0;
+    this.emitState();
     if (game.installPath && fs.existsSync(game.installPath) && hadDeployed) {
       await this.deployGame(gameId);
       syncedGameDir = true;
@@ -3528,52 +3588,62 @@ export class ModEngine {
       this.emitState();
     }
 
+    for (const target of targets) {
+      if (this.state.deployedByGame[gameId]?.some(record => record.modId === target.id)) continue;
+      const stagingDir = this.getModStagingDir(gameId, target.id);
+      if (fs.existsSync(stagingDir)) {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      }
+    }
+
     return { removedNames, syncedGameDir };
   }
 
   // ==================== Safe Non-Destructive Deploy & Purge ====================
 
-  purgeGame(gameId: string): { removedCount: number; restoredCount: number } {
+  purgeGame(gameId: string, preparingDeploy = false): { removedCount: number; restoredCount: number } {
     const game = this.getGameOrThrow(gameId);
-    const deployed = this.state.deployedByGame[gameId] ?? [];
-    const backupRoot = this.getBackupDir(gameId);
-
-    let removedCount = 0;
-    let restoredCount = 0;
-
-    if (game.installPath && fs.existsSync(game.installPath)) {
-      for (const rec of deployed) {
-        const targetAbs = path.join(game.installPath, rec.relativePath);
-        try {
-          if (fs.existsSync(targetAbs) || fs.lstatSync(targetAbs).isSymbolicLink()) {
-            fs.unlinkSync(targetAbs);
-            removedCount++;
-          }
-        } catch {
-          // absent
-        }
-
-        if (rec.hadOriginalBackup) {
-          const backupAbs = path.join(backupRoot, rec.relativePath);
-          if (fs.existsSync(backupAbs)) {
-            fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
-            fs.copyFileSync(backupAbs, targetAbs);
-            fs.unlinkSync(backupAbs);
-            restoredCount++;
-          }
-        }
-        removeEmptyParentDirs(path.dirname(targetAbs), game.installPath);
-      }
+    if (this.runningGames.get(gameId)?.size) throw new Error('游戏进程正在运行，请先退出再部署或还原。');
+    const records = this.state.deployedByGame[gameId] ?? [];
+    if (records.length && !this.state.deploymentRoots?.[gameId] && !this.legacyRootMatches(gameId, game.installPath)) {
+      throw new Error('无法核对旧部署清单的原游戏目录。请重新绑定原目录并检查原暂存仓库，已保留游戏文件和备份。');
     }
+    const roots = this.state.deploymentRoots?.[gameId] ?? { game: game.installPath, backups: this.getBackupDir(gameId) };
+    const recoveryRoot = inside(this.userDataDir, 'recovered-files/' + gameId + '/' + uid('restore'));
+    const { removedCount, restoredCount, recovered } = restoreFiles(roots, records, recoveryRoot);
+    if (recovered) this.addLog('warn', '已单独保存本地变更文件', recoveryRoot);
 
     this.state.deployedByGame[gameId] = [];
-    game.hasPendingChanges = (this.getActiveProfile(game).enabledModIds.length ?? 0) > 0;
+    game.deploymentPurged = !preparingDeploy;
+    game.hasPendingChanges = preparingDeploy;
     this.addLog(
       'info',
       `已纯净还原：${game.name}`,
       `清理 ${removedCount} 个 Mod 文件，恢复 ${restoredCount} 个原版备份`
     );
     this.emitState();
+    // Leave backups intact until the cleared manifest is durably saved.
+    for (const rec of records) {
+      if (rec.hadOriginalBackup) fs.rmSync(inside(roots.backups, rec.relativePath), { force: true });
+    }
+    if (this.state.deploymentRoots?.[gameId]) {
+      try {
+        if (fs.existsSync(roots.backups) && roots.backups.toLowerCase().startsWith(this.userDataDir.toLowerCase())) {
+          fs.rmSync(roots.backups, { recursive: true, force: true });
+        }
+      } catch {
+        // non-fatal
+      }
+      delete this.state.deploymentRoots[gameId];
+      this.saveState();
+    }
+    const installedIds = new Set((this.state.modsByGame[gameId] ?? []).map(mod => mod.id));
+    for (const id of new Set(records.map(record => record.modId))) {
+      if (!installedIds.has(id)) {
+        fs.rmSync(this.getModStagingDir(gameId, id), { recursive: true, force: true });
+        if (this.state.modStagingRoots) delete this.state.modStagingRoots[id];
+      }
+    }
     return { removedCount, restoredCount };
   }
 
@@ -3583,7 +3653,6 @@ export class ModEngine {
       throw new Error('游戏安装目录尚未配置或不存在，请先指定游戏目录或创建本地测试沙盒。');
     }
 
-    const { removedCount, restoredCount } = this.purgeGame(gameId);
 
     const profile = this.getActiveProfile(game);
     const mods = this.state.modsByGame[gameId] ?? [];
@@ -3607,93 +3676,58 @@ export class ModEngine {
       }
     }
 
-    const backupRoot = this.getBackupDir(gameId);
-    const deployedMap = new Map<string, DeployedFileRecord>();
-    let fallbackUsed = false;
-    let effectiveMethod: DeployMethod = game.deployMethod;
-    const warnings: string[] = [];
-
+    const gameRoot = fs.realpathSync(game.installPath);
+    checkSavePath(gameRoot);
+    const winners = new Map<string, PlanFile>();
+    const previous = new Map((this.state.deployedByGame[gameId] ?? []).map(r => [r.relativePath.toLowerCase(), r]));
     for (const mod of orderedEnabled) {
-      const modFilesRoot = path.join(this.getModStagingDir(gameId, mod.id), 'files');
-      if (!fs.existsSync(modFilesRoot)) {
-        warnings.push(`找不到 Mod "${mod.name}" 的暂存文件，已跳过。`);
-        continue;
-      }
-
+      const stage = inside(this.getModStagingDir(gameId, mod.id), 'files');
+      if (!mod.files.length) throw new Error(`模组没有可部署的文件：${mod.name}`);
       for (const rel of mod.files) {
-        const srcAbs = path.join(modFilesRoot, rel.replace(/\\/g, '/'));
-        if (!fs.existsSync(srcAbs)) continue;
-
-        // Respect per-mod target directory override!
-        const targetRel = resolveModFileTargetPath(mod, rel);
-        const destAbs = path.join(game.installPath, targetRel);
-        fs.mkdirSync(path.dirname(destAbs), { recursive: true });
-
-        const prevRec = deployedMap.get(targetRel.toLowerCase());
-        let hadOriginalBackup = prevRec?.hadOriginalBackup ?? false;
-
-        if (!prevRec && fs.existsSync(destAbs)) {
-          const backupAbs = path.join(backupRoot, targetRel);
-          fs.mkdirSync(path.dirname(backupAbs), { recursive: true });
-          if (!fs.existsSync(backupAbs)) {
-            fs.copyFileSync(destAbs, backupAbs);
-          }
-          hadOriginalBackup = true;
-        }
-
-        try {
-          if (fs.existsSync(destAbs) || fs.lstatSync(destAbs).isSymbolicLink()) {
-            fs.unlinkSync(destAbs);
-          }
-        } catch {
-          // not present
-        }
-
-        let methodUsed: DeployMethod = game.deployMethod;
-        if (game.deployMethod === 'hardlink') {
-          try {
-            fs.linkSync(srcAbs, destAbs);
-          } catch {
-            fs.copyFileSync(srcAbs, destAbs);
-            methodUsed = 'copy';
-            fallbackUsed = true;
-            effectiveMethod = 'copy';
-          }
-        } else if (game.deployMethod === 'symlink') {
-          try {
-            fs.symlinkSync(srcAbs, destAbs, 'file');
-          } catch {
-            try {
-              fs.linkSync(srcAbs, destAbs);
-              methodUsed = 'hardlink';
-              fallbackUsed = true;
-              effectiveMethod = 'hardlink';
-            } catch {
-              fs.copyFileSync(srcAbs, destAbs);
-              methodUsed = 'copy';
-              fallbackUsed = true;
-              effectiveMethod = 'copy';
-            }
-          }
-        } else {
-          fs.copyFileSync(srcAbs, destAbs);
-        }
-
-        deployedMap.set(targetRel.toLowerCase(), {
-          relativePath: targetRel,
-          modId: mod.id,
-          method: methodUsed,
-          hadOriginalBackup,
-        });
+        const src = inside(stage, rel);
+        if (!fs.statSync(src, { throwIfNoEntry: false })?.isFile()) throw new Error(`暂存文件缺失：${mod.name} / ${rel}`);
+        const target = resolveModFileTargetPath(mod, rel);
+        checkSavePath(target);
+        if (!game.isSandbox) checkPluginFile(src, target);
+        const key = target.toLowerCase();
+        const dest = inside(gameRoot, target, previous.get(key)?.method === 'symlink');
+        if (fs.lstatSync(dest, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`目标与现有文件夹冲突：${target}`);
+        winners.set(key, { src, rel: target, modId: mod.id });
       }
     }
-
-    if (fallbackUsed) {
-      warnings.push('检测到跨盘符或系统权限限制，部分文件已自动安全回退为备份复制模式。');
-    }
-
-    const finalRecords = Array.from(deployedMap.values());
+    const files = [...winners.values()];
+    const { removedCount, restoredCount } = this.purgeGame(gameId, true);
+    const roots = { game: gameRoot, backups: inside(this.userDataDir, 'deployment-backups/' + gameId + '/' + uid('deploy')) };
+    const finalRecords = prepareDeployment(roots, files, game.deployMethod);
+    (this.state.deploymentRoots ??= {})[gameId] = roots;
     this.state.deployedByGame[gameId] = finalRecords;
+    game.hasPendingChanges = true;
+    this.saveState();
+    let failedIndex = -1;
+    try {
+      for (let index = 0; index < files.length; index++) {
+        failedIndex = index;
+        applyFile(roots, files[index], finalRecords[index]);
+      }
+    } catch (error) {
+      // Only roll back files that were actually written or attempted; leave untouched trailing vanilla files intact
+      // so restoreFiles never falsely flags untouched vanilla files as "local edits".
+      const touched = failedIndex >= 0 ? finalRecords.slice(0, failedIndex + 1) : [];
+      const untouched = failedIndex >= 0 ? finalRecords.slice(failedIndex + 1) : finalRecords;
+      this.state.deployedByGame[gameId] = touched;
+      this.saveState();
+      for (const rec of untouched) {
+        if (rec.hadOriginalBackup) {
+          fs.rmSync(inside(roots.backups, rec.relativePath), { force: true });
+        }
+      }
+      this.purgeGame(gameId, true);
+      throw error;
+    }
+    const fallbackUsed = finalRecords.some(record => record.method !== game.deployMethod);
+    const effectiveMethod = finalRecords.find(record => record.method !== game.deployMethod)?.method ?? game.deployMethod;
+    const warnings = fallbackUsed ? ['部分文件已使用备用部署方式。'] : [];
+    game.deploymentPurged = false;
     game.hasPendingChanges = false;
     game.lastDeployedAt = new Date().toISOString();
 
@@ -3753,6 +3787,7 @@ export class ModEngine {
 
   deleteProfile(gameId: string, profileId: string): void {
     const game = this.getGameOrThrow(gameId);
+    if (this.state.bisectByGame?.[gameId]?.profileId === profileId) throw new Error('请先结束该方案的二分排查。');
     if (game.profiles.length <= 1) {
       throw new Error('至少需要保留一个配置方案');
     }
@@ -3801,17 +3836,45 @@ export class ModEngine {
 
   // ==================== Launch Game & Settings ====================
 
-  launchGame(gameId: string): {
+  async launchGame(gameId: string): Promise<{
     launched: boolean;
     command: string;
     launchMode: 'steam' | 'exe';
     steamUrl?: string;
     needsDesktopApp?: boolean;
     note?: string;
-  } {
+  }> {
     const game = this.getGameOrThrow(gameId);
+    if (game.hasPendingChanges) throw new Error('当前方案尚未成功部署，请先完成部署再启动游戏。');
     if (!game.installPath || !fs.existsSync(game.installPath)) {
       throw new Error('游戏目录未配置，请先指定游戏安装目录或创建本地测试沙盒。');
+    }
+
+    const issues = computeDependencyIssues(this.state.modsByGame[gameId] ?? [], this.getActiveProfile(game));
+    if (!game.deploymentPurged && issues.length) throw new Error(`请先补齐或启用前置依赖：${issues.map(i => i.depString).join('、')}`);
+
+    const deployed = this.state.deployedByGame[gameId] ?? [];
+    const root = fs.realpathSync(game.installPath);
+    const recordedRoot = this.state.deploymentRoots?.[gameId]?.game;
+    if (deployed.length && recordedRoot && path.resolve(recordedRoot).toLowerCase() !== root.toLowerCase()) {
+      throw new Error('部署记录对应其他目录，请还原原目录后重新部署。');
+    }
+    for (const rec of deployed) {
+      const dest = inside(root, rec.relativePath, rec.method === 'symlink');
+      if (!fs.statSync(dest, { throwIfNoEntry: false })?.isFile()) throw new Error(`部署文件缺失，请重新部署：${rec.relativePath}`);
+      if (!game.isSandbox) checkPluginFile(dest, rec.relativePath);
+    }
+    if (!game.isSandbox && game.engine === 'bepinex' && deployed.some(r => /^bepinex[\\/](plugins|patchers)[\\/].*\.dll$/i.test(r.relativePath))) {
+      const core = path.join(root, 'BepInEx', 'core');
+      if (!fs.existsSync(core) || !fs.readdirSync(core).some(name => /^bepinex(\.core)?\.dll$/i.test(name))) {
+        throw new Error('插件已部署，但缺少 BepInEx 核心，请安装匹配的加载器后再启动。');
+      }
+    }
+    if (!game.isSandbox && (game.steamAppId === '413150' || game.nexusDomain === 'stardewvalley') &&
+        deployed.some(r => /^mods[\\/].*[\\/]manifest\.json$/i.test(r.relativePath)) &&
+        !fs.existsSync(path.join(root, 'StardewModdingAPI.exe')) &&
+        !/stardewmoddingapi/i.test(game.executablePath || '')) {
+      throw new Error('已部署 SMAPI 模组，但没有找到 StardewModdingAPI.exe，请先安装或指定 SMAPI 加载器。');
     }
 
     // Auto-detect installed Mod Loader executables across ALL supported games
@@ -3836,10 +3899,10 @@ export class ModEngine {
       { relPath: 'bin/Win64_Shipping_Client/Bannerlord.BLSE.LauncherEx.exe', label: 'BLSE 骑砍2 加载器' },
     ];
     let detectedLoader: { absPath: string; label: string } | null = null;
-    if (!game.isSandbox && game.installPath && fs.existsSync(game.installPath)) {
+    if (!game.deploymentPurged && !game.isSandbox && game.installPath && fs.existsSync(game.installPath)) {
       for (const candidate of AUTO_MOD_LOADERS) {
         const candidateAbs = path.join(game.installPath, candidate.relPath);
-        if (fs.existsSync(candidateAbs)) {
+        if (fs.statSync(candidateAbs, { throwIfNoEntry: false })?.isFile()) {
           detectedLoader = { absPath: candidateAbs, label: candidate.label };
           break;
         }
@@ -3861,7 +3924,7 @@ export class ModEngine {
 
     // Steam games without a dedicated loader executable: launch through Steam protocol / steam.exe -applaunch
     if (isSteamGame) {
-      const steamUrl = `steam://rungameid/${game.steamAppId}`;
+      let steamUrl = `steam://rungameid/${game.steamAppId}`;
       const args = game.launchArgs ? game.launchArgs.split(/\s+/).filter(Boolean) : [];
       // Cyberpunk 2077 REDmod: automatically pass -modded when <gameRoot>/mods/ has REDmod packages
       const isCyberpunk = game.steamAppId === '1091500' || game.nexusDomain === 'cyberpunk2077';
@@ -3888,11 +3951,15 @@ export class ModEngine {
             windowsHide: false,
             stdio: 'ignore',
           });
+          await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
           child.unref();
           launchedViaSteamExe = true;
         }
       }
 
+      if (args.length && !launchedViaSteamExe) {
+        steamUrl = `steam://run/${game.steamAppId}//${encodeURIComponent(args.join(' '))}/`;
+      }
       this.addLog('success', `通过 Steam 启动游戏：${game.name}`, steamUrl);
       this.emitState();
       return {
@@ -3917,7 +3984,7 @@ export class ModEngine {
             : path.join(game.installPath, game.executablePath);
         })();
 
-    if (!fs.existsSync(exeAbs)) {
+    if (!fs.statSync(exeAbs, { throwIfNoEntry: false })?.isFile()) {
       throw new Error(`找不到启动文件：${exeAbs}`);
     }
 
@@ -3943,8 +4010,12 @@ export class ModEngine {
     const workDir = path.dirname(exeAbs) || game.installPath;
     const launchedAt = Date.now();
     const useDetachedConsole = Boolean(detectedLoader);
+    if (isScript && [exeAbs, ...args].some(arg => /["%&|<>^!\r\n]/.test(arg))) {
+      throw new Error('启动脚本路径或参数包含命令解释器特殊字符，请改用游戏的可执行文件。');
+    }
     const child = isScript
-      ? spawn('cmd.exe', ['/c', 'start', '""', exeAbs, ...args], {
+      ? spawn('cmd.exe', ['/d', '/v:off', '/s', '/c', '"' + [exeAbs, ...args].map(arg => '"' + arg + '"').join(' ') + '"'], {
+          windowsVerbatimArguments: true,
           cwd: workDir,
           detached: true,
           windowsHide: false,
@@ -3957,6 +4028,15 @@ export class ModEngine {
           stdio: 'ignore',
         });
 
+    await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+    const processIds = this.runningGames.get(gameId) ?? new Set<number>();
+    const pid = child.pid!;
+    processIds.add(pid);
+    this.runningGames.set(gameId, processIds);
+    child.once('exit', () => {
+      processIds.delete(pid);
+      if (!processIds.size) this.runningGames.delete(gameId);
+    });
     if (isScript) {
       child.unref();
     } else {
@@ -3976,7 +4056,7 @@ export class ModEngine {
     }
 
     const launchNote = detectedLoader
-      ? `已自动通过 ${detectedLoader.label} (${path.basename(exeAbs)}) 启动，所有已部署 Mod 将随之加载！`
+      ? `已自动通过 ${detectedLoader.label} (${path.basename(exeAbs)}) 启动，请在游戏或加载器日志中确认模组加载状态。`
       : undefined;
     this.addLog(
       'success',
@@ -4080,7 +4160,9 @@ export class ModEngine {
     const testingHalf = suspects.slice(0, mid);
     const benchHalf = suspects.slice(mid);
 
+    if (this.state.bisectByGame?.[gameId]) throw new Error('已有排查会话，请先结束。');
     const session: BisectSession = {
+      profileId: profile.id,
       gameId,
       startedAt: new Date().toISOString(),
       round: 1,
@@ -4122,6 +4204,7 @@ export class ModEngine {
   ): Promise<BisectSession> {
     const game = this.getGameOrThrow(gameId);
     const session = this.state.bisectByGame?.[gameId];
+    if (session && session.profileId !== game.activeProfileId) throw new Error('请切回发起排查的方案。');
     if (!session || session.status !== 'testing') {
       throw new Error('当前没有进行中的 50/50 二分排查会话。');
     }
@@ -4136,7 +4219,8 @@ export class ModEngine {
       remainingCount: nextPool.length,
     });
 
-    const profile = this.getActiveProfile(game);
+    const profile = game.profiles.find(p => p.id === (session.profileId ?? game.activeProfileId));
+    if (!profile || profile.id !== game.activeProfileId) throw new Error('请切回发起二分排查的配置方案后继续。');
 
     if (nextPool.length <= 1) {
       session.suspectPoolIds = nextPool;
@@ -4182,14 +4266,16 @@ export class ModEngine {
     const session = this.state.bisectByGame?.[gameId];
     if (!session) return;
 
-    const profile = this.getActiveProfile(game);
+    const profile = game.profiles.find(p => p.id === (session.profileId ?? game.activeProfileId));
+    if (!profile || profile.id !== game.activeProfileId) throw new Error('请切回发起二分排查的配置方案后继续。');
+    const existingModIds = new Set((this.state.modsByGame[gameId] ?? []).map((m) => m.id));
     if (action === 'disable-culprit' && session.culpritModId) {
       profile.enabledModIds = session.originalEnabledModIds.filter(
-        (id) => id !== session.culpritModId
+        (id) => id !== session.culpritModId && existingModIds.has(id)
       );
       this.addLog('success', '已禁用锁定的崩溃 Mod 并恢复其余 Mod');
     } else {
-      profile.enabledModIds = [...session.originalEnabledModIds];
+      profile.enabledModIds = session.originalEnabledModIds.filter((id) => existingModIds.has(id));
       this.addLog('info', '已结束 50/50 排查并恢复原始启用状态');
     }
 
@@ -4205,10 +4291,24 @@ export class ModEngine {
   }
 
   updateSettings(patch: Partial<AppSettings>): AppSettings {
-    Object.assign(this.state.settings, patch);
-    if (patch.stagingRoot) {
+    if (patch.stagingRoot !== undefined && !path.isAbsolute(patch.stagingRoot)) throw new Error('暂存目录必须为绝对路径');
+    if (patch.stagingRoot && path.resolve(patch.stagingRoot) !== path.resolve(this.state.settings.stagingRoot)) {
       fs.mkdirSync(patch.stagingRoot, { recursive: true });
+      this.state.modStagingRoots ??= {};
+      this.state.deploymentRoots ??= {};
+      for (const game of this.state.games) {
+        for (const mod of this.state.modsByGame[game.id] ?? []) {
+          this.state.modStagingRoots[mod.id] ??= this.state.settings.stagingRoot;
+        }
+        if (this.state.deployedByGame[game.id]?.length) {
+          if (!this.state.deploymentRoots[game.id] && !this.legacyRootMatches(game.id, game.installPath)) {
+            throw new Error('请先核对旧部署清单对应的游戏与暂存目录，再更改仓库。');
+          }
+          this.state.deploymentRoots[game.id] ??= { game: fs.realpathSync(game.installPath), backups: this.getBackupDir(game.id) };
+        }
+      }
     }
+    Object.assign(this.state.settings, patch);
     setCloudflarePreferredConfig(
       Boolean(this.state.settings.cfPreferredEnabled),
       this.state.settings.cfPreferredIp || ''

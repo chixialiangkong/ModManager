@@ -293,12 +293,16 @@ export const InstalledModsView: React.FC<InstalledModsViewProps> = ({
               <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0" />
               <div className="text-[12.5px] text-[#92400E] min-w-0">
                 <span className="font-semibold">
-                  检测到 {missingDepsCount} 项前置依赖缺失或未启用：
+                  检测到 {missingDepsCount} 项前置依赖缺失、未启用或版本过低：
                 </span>
                 <span className="font-mono-data text-[#B45309] ml-1.5">
                   {dependencyIssues
                     .slice(0, 3)
-                    .map((d) => d.depFullName)
+                    .map((d) =>
+                      d.status === 'outdated' && d.requiredVersion
+                        ? `${d.depFullName} (需 v${d.requiredVersion})`
+                        : d.depFullName
+                    )
                     .join('、')}
                   {missingDepsCount > 3 ? ` 等` : ''}
                 </span>
@@ -836,7 +840,7 @@ export const InstalledModsView: React.FC<InstalledModsViewProps> = ({
                       >
                         <span className="truncate">{dep}</span>
                         <span className="shrink-0 font-sans text-[10.5px] font-semibold">
-                          {issue ? (issue.status === 'disabled' ? '未启用' : '缺失') : '已满足'}
+                          {issue ? (issue.status === 'outdated' ? '版本过低' : issue.status === 'disabled' ? '未启用' : '缺失') : '已满足'}
                         </span>
                       </div>
                     );

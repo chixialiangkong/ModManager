@@ -395,6 +395,11 @@ async function singleStreamResumableDownload(
   const cdnNode = primary ? formatNodeTag(primary) : fallbackMirror.shortName || '直连节点';
   const latencyMs = primary?.latencyMs ?? 0;
 
+  // A segmented partial is preallocated. Its length is not a contiguous download offset.
+  if (fs.existsSync(metaPath)) {
+    fs.rmSync(partPath, { force: true });
+    fs.rmSync(metaPath, { force: true });
+  }
   let existingBytes = 0;
   if (acceptRanges && fs.existsSync(partPath)) {
     const st = fs.statSync(partPath);
@@ -642,14 +647,15 @@ export async function downloadFileAccelerated(
       pieces,
       updatedAt: Date.now(),
     };
-    // Pre-allocate exact file size on disk so concurrent offset writes never corrupt layout
+    // Write checkpoint metadata BEFORE pre-allocating .starpart so a crash or abort
+    // between open/truncate and metadata write can never leave an unmarked full-size zero file.
+    safeWriteMeta(metaPath, meta);
     const initHandle = await fs.promises.open(partPath, 'w');
     try {
       await initHandle.truncate(totalBytes);
     } finally {
       await initHandle.close();
     }
-    safeWriteMeta(metaPath, meta);
   }
 
   const pieces = meta.pieces;

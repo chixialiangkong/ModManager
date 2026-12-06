@@ -42,8 +42,8 @@ export function resolveModFileTargetPath(mod: InstalledMod, stagedRelFile: strin
  * Semantic / dotted version comparison: returns > 0 if latest > current.
  */
 export function compareVersions(latest: string, current: string): number {
-  const parse = (v: string) =>
-    v
+  const parse = (v: string | undefined | null) =>
+    String(v ?? '')
       .replace(/^v/i, '')
       .split(/[^0-9]+/)
       .filter(Boolean)
@@ -57,7 +57,7 @@ export function compareVersions(latest: string, current: string): number {
     const nb = b[i] ?? 0;
     if (na !== nb) return na - nb;
   }
-  return latest.trim() === current.trim() ? 0 : 0;
+  return 0;
 }
 
 /**
@@ -149,12 +149,25 @@ export function computeDependencyIssues(
   if (!profile) return [];
   const enabledSet = new Set(profile.enabledModIds);
 
-  // Index installed mods by normalized fullName & name
+  // Index installed mods by normalized fullName & name, preferring enabled & newer versions
   const installedByKey = new Map<string, InstalledMod>();
+  const registerBest = (key: string, candidate: InstalledMod) => {
+    const prev = installedByKey.get(key);
+    if (!prev) {
+      installedByKey.set(key, candidate);
+      return;
+    }
+    const prevEnabled = enabledSet.has(prev.id);
+    const candEnabled = enabledSet.has(candidate.id);
+    const verDiff = compareVersions(candidate.version, prev.version);
+    if ((candEnabled && !prevEnabled) || (candEnabled === prevEnabled && verDiff > 0)) {
+      installedByKey.set(key, candidate);
+    }
+  };
   for (const m of mods) {
-    if (m.fullName) installedByKey.set(m.fullName.toLowerCase(), m);
-    installedByKey.set(m.name.toLowerCase(), m);
-    installedByKey.set(m.name.replace(/\s+/g, '_').toLowerCase(), m);
+    if (m.fullName) registerBest(m.fullName.toLowerCase(), m);
+    registerBest(m.name.toLowerCase(), m);
+    registerBest(m.name.replace(/\s+/g, '_').toLowerCase(), m);
   }
 
   const issues: DependencyIssue[] = [];
@@ -178,7 +191,8 @@ export function computeDependencyIssues(
         installedByKey.get(depShortName.replace(/_/g, ' ').toLowerCase());
 
       if (matched) {
-        if (!enabledSet.has(matched.id)) {
+        const outdated = requiredVersion && compareVersions(requiredVersion, matched.version) > 0;
+        if (outdated || !enabledSet.has(matched.id)) {
           const k = `${mod.id}:${depFullName.toLowerCase()}`;
           if (!seen.has(k)) {
             seen.add(k);
@@ -188,7 +202,7 @@ export function computeDependencyIssues(
               depString: trimmed,
               depFullName,
               requiredVersion,
-              status: 'disabled',
+              status: outdated ? 'outdated' : 'disabled',
               existingModId: matched.id,
             });
           }

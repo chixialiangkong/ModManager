@@ -196,7 +196,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('game:delete', (_e, gameId) => engine.deleteGame(gameId));
   ipcMain.handle('game:createSandbox', (_e, gameId) => engine.createSandboxForGame(gameId));
   ipcMain.handle('game:launch', async (_e, gameId) => {
-    const res = engine.launchGame(gameId);
+    const res = await engine.launchGame(gameId);
     if (res.launchMode === 'steam' && res.steamUrl) {
       await shell.openExternal(res.steamUrl);
     }

@@ -54,6 +54,7 @@ export interface GameConfig {
   profiles: GameProfile[];
   /** True when profile/mod toggles changed since last deploy */
   hasPendingChanges?: boolean;
+  deploymentPurged?: boolean;
   lastDeployedAt?: string;
   isSandbox?: boolean;
 }
@@ -99,6 +100,8 @@ export interface InstalledMod {
 }
 
 export interface DeployedFileRecord {
+  deployedHash?: string;
+  linkSource?: string;
   /** Normalized relative path inside game root */
   relativePath: string;
   /** Mod id that owns this deployed file */
@@ -124,7 +127,7 @@ export interface DependencyIssue {
   depString: string;
   depFullName: string;
   requiredVersion?: string;
-  status: 'missing' | 'disabled';
+  status: 'missing' | 'disabled' | 'outdated';
   existingModId?: string;
 }
 
@@ -443,6 +446,7 @@ export interface ProcessCrashAlert {
 }
 
 export interface BisectSession {
+  profileId?: string;
   gameId: string;
   startedAt: string;
   round: number;

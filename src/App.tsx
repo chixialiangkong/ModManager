@@ -40,6 +40,13 @@ function cleanErrorMessage(err: unknown): string {
     .trim();
 }
 
+function installedLocation(state: AppStatePayload, gameId: string, modId: string): string {
+  const files = (state.deployedByGame[gameId] ?? []).filter(record => record.modId === modId);
+  return files.length
+    ? `已部署 ${files.length} 个文件，位置：${files[0].relativePath}`
+    : '已入库，当前没有此模组生效的部署文件';
+}
+
 export const App: React.FC = () => {
   const [appState, setAppState] = useState<AppStatePayload | null>(null);
   const [activeGameId, setActiveGameId] = useState<string>('');
@@ -71,6 +78,7 @@ export const App: React.FC = () => {
       if (prev && state.games.some((g) => g.id === prev)) return prev;
       return state.games[0]?.id ?? '';
     });
+    return state;
   }, []);
 
   const refreshFrameworks = useCallback(async (gameId: string) => {
@@ -117,10 +125,10 @@ export const App: React.FC = () => {
       starApi
         .installFromNxmUrl(ev.rawUrl)
         .then(async (mod) => {
-          await refreshState();
+          const state = await refreshState();
           if (mod) {
             toast.success(`Nexus 一键安装完成：${mod.name} v${mod.version}`, {
-              description: mod.autoRouteNote || undefined,
+              description: installedLocation(state, mod.gameId, mod.id),
             });
           }
         })
@@ -225,7 +233,7 @@ export const App: React.FC = () => {
     if (!activeGame) return;
     try {
       if (activeGame.hasPendingChanges && activeGame.installPath) {
-        await handleDeployGame();
+        if (!await handleDeployGame()) return;
       }
       const res = await starApi.launchGame(activeGame.id);
       if (res.launchMode === 'steam' && res.steamUrl && !isElectronEnv()) {
@@ -272,8 +280,10 @@ export const App: React.FC = () => {
           res.warnings[0] ||
           (res.restoredCount > 0 ? `已还原 ${res.restoredCount} 个原版文件` : '游戏目录已与当前方案同步'),
       });
+      return true;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
       setIsDeploying(false);
     }
@@ -586,16 +596,17 @@ export const App: React.FC = () => {
 
       const mod = await starApi.installOnlineMod(activeGame.id, item, options);
       toast.dismiss(loadingToastId);
-      await refreshState();
+      const state = await refreshState();
       await refreshFrameworks(activeGame.id);
       if (mod) {
+        const status = installedLocation(state, mod.gameId, mod.id);
         const prereqSuffix =
           autoInstalledPrereqs.length > 0
             ? `（已同时补齐前置：${autoInstalledPrereqs.join('、')}）`
             : '';
         toast.success(`一键安装完成：${mod.name} v${mod.version}`, {
           description:
-            `${mod.autoRouteNote || (activeGame.installPath ? '已入库并按规则同步部署' : '已安全入库，绑定游戏目录后即可一键部署')}${prereqSuffix}`,
+            `${status}${prereqSuffix}`,
         });
       }
     } catch (err) {
@@ -853,7 +864,7 @@ export const App: React.FC = () => {
               deployedCount={activeDeployed.length}
               isDeploying={isDeploying}
               onLaunchGame={handleLaunchGame}
-              onDeployGame={handleDeployGame}
+              onDeployGame={async () => { await handleDeployGame(); }}
               onPurgeGame={handlePurgeGame}
               onImportLocalMod={handleImportLocalMod}
               onOpenGameDir={() => starApi.openPath(activeGame.installPath)}
@@ -923,7 +934,7 @@ export const App: React.FC = () => {
               mods={activeMods}
               conflicts={conflicts}
               onReorderLoadOrder={handleReorderLoadOrder}
-              onDeployGame={handleDeployGame}
+              onDeployGame={async () => { await handleDeployGame(); }}
             />
           )}
 
@@ -933,7 +944,7 @@ export const App: React.FC = () => {
               mods={activeMods}
               lastCrashAlert={lastCrashAlert}
               onClearCrashAlert={() => setLastCrashAlert(null)}
-              onDeployGame={handleDeployGame}
+              onDeployGame={async () => { await handleDeployGame(); }}
               onLaunchGame={handleLaunchGame}
               onInstallFramework={handleInstallFramework}
               onResolveDependencies={handleResolveDependencies}
@@ -950,7 +961,7 @@ export const App: React.FC = () => {
                 }
               }}
               onOpenExternal={(url) => starApi.openExternal(url)}
-              onStateMutated={refreshState}
+              onStateMutated={async () => { await refreshState(); }}
               onNotify={(type, msg, desc) => {
                 if (type === 'success') toast.success(msg, { description: desc });
                 else if (type === 'error') toast.error(msg, { description: desc });
@@ -1070,10 +1081,10 @@ export const App: React.FC = () => {
           try {
             const installed = await starApi.resolvePendingModInstall(pendingId, decision);
             setPendingInstallPrompt(null);
-            await refreshState();
+            const state = await refreshState();
             if (activeGame) await refreshFrameworks(activeGame.id);
             toast.success(`已按所选配置安装：${installed.name} v${installed.version}`, {
-              description: installed.autoRouteNote || '已自动归位并同步部署',
+              description: installedLocation(state, installed.gameId, installed.id),
             });
           } catch (err) {
             toast.error(`安装失败：${cleanErrorMessage(err)}`);

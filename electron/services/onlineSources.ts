@@ -7,6 +7,7 @@ import type {
   OnlineModItem,
   OnlineModVersion,
 } from '../../shared/types';
+import { compareVersions } from '../../shared/conflicts';
 import { smartFetch } from './httpClient';
 import { lookupChineseGameViaBaike, matchKnownGame } from './gameScanner';
 import type { TranslatorService } from './translator';
@@ -229,7 +230,7 @@ export class OnlineSourcesService {
           fileSize: single.fileSize || 0,
           downloads: single.downloads,
           dateCreated: single.updatedAt,
-          dependencies: single.dependencies,
+          dependencies: versionNum && versionNum !== single.version ? [] : single.dependencies,
         },
       };
     }
@@ -240,9 +241,10 @@ export class OnlineSourcesService {
       const fullName = `${owner}-${pkgName}`.toLowerCase();
       const match = catalog.items.find((i) => i.fullName.toLowerCase() === fullName);
       if (match) {
-        const ver =
-          (versionNum ? match.versions?.find((v) => v.versionNumber === versionNum) : undefined) ??
-          match.versions?.[0];
+        const ver = versionNum
+          ? match.versions?.find((v) => v.versionNumber === versionNum) ??
+            match.versions?.find((v) => compareVersions(v.versionNumber, versionNum) >= 0)
+          : match.versions?.[0];
         if (ver) return { item: match, version: ver };
       }
     }
