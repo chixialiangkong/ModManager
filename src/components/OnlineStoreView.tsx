@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search,
   Download,
@@ -163,11 +163,16 @@ export const OnlineStoreView: React.FC<OnlineStoreViewProps> = ({
     return () => clearTimeout(t);
   }, [query]);
 
+  const catalogReqSeqRef = useRef(0);
+
   const loadCatalog = useCallback(async () => {
+    const reqId = ++catalogReqSeqRef.current;
+
     if (source === 'custom-url' && !game.customFeedUrl) {
       setItems([]);
       setTotal(0);
       setError(null);
+      setLoading(false);
       return;
     }
 
@@ -182,6 +187,7 @@ export const OnlineStoreView: React.FC<OnlineStoreViewProps> = ({
       setItems([]);
       setTotal(0);
       setError('NO_TS_COMMUNITY');
+      setLoading(false);
       return;
     }
 
@@ -200,16 +206,20 @@ export const OnlineStoreView: React.FC<OnlineStoreViewProps> = ({
         nexusApiKey: settings.nexusApiKey,
         customFeedUrl: game.customFeedUrl,
       });
+      if (reqId !== catalogReqSeqRef.current) return;
       setItems(res.items);
       setTotal(res.total);
       setCategories(res.categories);
       setResolvedNexusLabel(res.resolvedDomain || '');
     } catch (err) {
+      if (reqId !== catalogReqSeqRef.current) return;
       setItems([]);
       setTotal(0);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (reqId === catalogReqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [
     source,
@@ -621,16 +631,26 @@ export const OnlineStoreView: React.FC<OnlineStoreViewProps> = ({
               <div className="flex items-center gap-2 text-[#52525B] min-w-0">
                 <KeyRound className="w-3.5 h-3.5 text-[#0D0D0D] shrink-0" />
                 <span className="truncate">
-                  免密钥直连 Nexus 全库（{resolvedNexusLabel || game.nexusDomain || game.name}）· 支持搜索与查看文件；绑定 API Key 或注册 nxm:// 后可应用内一键下载
+                  免密钥直连 Nexus 全库（{resolvedNexusLabel || game.nexusDomain || game.name}）· 如需在 Nexus 内下载，请先配置页面底部的 Personal API Key
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={onGoSettings}
-                className="btn-tactile h-7 px-3 rounded-full bg-white hover:bg-[#F4F4F5] border border-[#E4E4E7] text-[11.5px] font-semibold text-[#0D0D0D] shrink-0 cursor-pointer"
-              >
-                绑定 API Key
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onOpenExternal('https://next.nexusmods.com/settings/api-keys')}
+                  className="btn-tactile h-7 px-3 rounded-full bg-white hover:bg-[#F4F4F5] border border-[#E4E4E7] text-[11.5px] font-medium text-[#2563EB] flex items-center gap-1 cursor-pointer"
+                >
+                  <span>申请 API Key</span>
+                  <ExternalLink className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={onGoSettings}
+                  className="btn-tactile h-7 px-3 rounded-full bg-[#0D0D0D] hover:bg-[#27272A] text-[11.5px] font-semibold text-white cursor-pointer"
+                >
+                  填写 API Key
+                </button>
+              </div>
             </div>
           )}
 

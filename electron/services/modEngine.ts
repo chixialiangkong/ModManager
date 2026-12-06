@@ -193,18 +193,34 @@ function removeEmptyParentDirs(startDir: string, stopAtDir: string): void {
 function buildDownloadErrorInfo(
   rawMessage: string,
   fallbackUrl?: string
-): { error: string; errorHint: string; isNexusFreeGate: boolean; fallbackUrl?: string } {
+): {
+  error: string;
+  errorHint: string;
+  errorKind: 'missing-nexus-key' | 'nexus-free-nxm' | 'network' | 'generic';
+  fallbackUrl?: string;
+} {
   const cleaned = rawMessage
     .replace(/^Error:\s*/i, '')
-    .replace(/^NEXUS_FREE_USE_NXM:\s*/i, '')
+    .replace(/^NEXUS_MISSING_API_KEY:\s*/i, '')
+    .replace(/^NEXUS_FREE_USE_NXM(?:\[fileId=\d+\])?:\s*/i, '')
     .trim();
+
+  if (rawMessage.includes('NEXUS_MISSING_API_KEY')) {
+    return {
+      error: cleaned || '需要配置 Nexus Personal API Key 才能下载',
+      errorHint:
+        '请点击「申请 Personal API Key」打开 Nexus 网页，一直滑到页面最底部找到 Personal API Key（不要选上方第三方软件 Key）生成并复制，再点「前往设置填写」保存即可。',
+      errorKind: 'missing-nexus-key',
+      fallbackUrl: 'https://next.nexusmods.com/settings/api-keys',
+    };
+  }
 
   if (rawMessage.includes('NEXUS_FREE_USE_NXM')) {
     return {
-      error: cleaned || 'Nexus 免费账号需通过网页触发下载',
+      error: cleaned || 'Nexus 免费账号需在官方下载页点击 Slow Download',
       errorHint:
-        'Nexus 官方限制 Free 免费账号无法直接从 API 拉取文件：请点击「打开 Nexus 文件页」→ 点 “Mod Manager Download”（已注册 nxm:// 将自动接管多线程下载），或手动下载 ZIP 后拖入窗口安装。',
-      isNexusFreeGate: true,
+        '点击下方「打开应用内 Nexus 下载页」后在官方页面点一下 Slow Download，小窗捕获 nxm:// 后会自动关闭并立即启动内置 8 线程分片 + CDN 优选下载安装。',
+      errorKind: 'nexus-free-nxm',
       fallbackUrl,
     };
   }
@@ -212,8 +228,8 @@ function buildDownloadErrorInfo(
     return {
       error: cleaned,
       errorHint:
-        '下载链接权限校验失败或临时签名已过期：请检查设置中的 Personal API Key 是否有效，或重新从 Nexus 网页触发 nxm:// 下载。',
-      isNexusFreeGate: false,
+        '下载链接权限校验失败或临时签名已过期：请检查设置中的 Personal API Key 是否有效，或重新从 Nexus 网页触发 Slow Download / nxm:// 下载。',
+      errorKind: 'generic',
       fallbackUrl,
     };
   }
@@ -221,7 +237,7 @@ function buildDownloadErrorInfo(
     return {
       error: cleaned,
       errorHint: '远端文件链接已失效或被作者移除，请刷新模组列表并尝试安装最新版本。',
-      isNexusFreeGate: false,
+      errorKind: 'generic',
       fallbackUrl,
     };
   }
@@ -229,7 +245,7 @@ function buildDownloadErrorInfo(
     return {
       error: cleaned,
       errorHint: '远端接口触发频率限制，已保留已下载分片进度，请稍等 10~30 秒后点击「继续续传」。',
-      isNexusFreeGate: false,
+      errorKind: 'network',
     };
   }
   if (/超时|timeout|ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|socket|断开|停滞|fetch failed/i.test(cleaned)) {
@@ -237,7 +253,7 @@ function buildDownloadErrorInfo(
       error: cleaned,
       errorHint:
         '网络连接中断或节点响应缓慢：已自动保存磁盘断点进度（.starpart），建议前往「系统与接口」开启 Cloudflare 优选 IP 或 DoH 加密解析后点击「继续续传」。',
-      isNexusFreeGate: false,
+      errorKind: 'network',
     };
   }
   if (/zip|ADM-ZIP|Invalid or unsupported|END header/i.test(cleaned)) {
@@ -245,7 +261,7 @@ function buildDownloadErrorInfo(
       error: cleaned,
       errorHint:
         '压缩包校验失败（可能是下载不完整，或该 Mod 为 .7z / .rar 格式而非 .zip）：可重试下载，或手动解压后直接将文件夹拖入窗口安装。',
-      isNexusFreeGate: false,
+      errorKind: 'generic',
       fallbackUrl,
     };
   }
@@ -253,14 +269,14 @@ function buildDownloadErrorInfo(
     return {
       error: cleaned,
       errorHint: '已保存当前所有分片进度，随时点击「继续续传」即可从断点恢复下载。',
-      isNexusFreeGate: false,
+      errorKind: 'generic',
     };
   }
   return {
     error: cleaned || '下载或安装过程中发生未知错误',
     errorHint:
       '点击「继续续传」可从已保存的分片位置重试；若反复失败，建议前往「网络加速设置」测速优选节点或检查代理。',
-    isNexusFreeGate: false,
+    errorKind: 'generic',
     fallbackUrl,
   };
 }
@@ -1204,63 +1220,6 @@ export class ModEngine {
     return { installPath: sandboxDir, executablePath: game.executablePath };
   }
 
-  async installSampleDemoMods(gameId: string): Promise<InstalledMod[]> {
-    const game = this.getGameOrThrow(gameId);
-    if (!game.installPath || !fs.existsSync(game.installPath)) {
-      this.createSandboxForGame(gameId);
-    }
-
-    const tmpDir = path.join(this.userDataDir, 'tmp-samples');
-    fs.mkdirSync(tmpDir, { recursive: true });
-
-    const makeZip = (fileName: string, files: Record<string, string>) => {
-      const zip = new AdmZip();
-      for (const [rel, content] of Object.entries(files)) {
-        zip.addFile(rel, Buffer.from(content, 'utf-8'));
-      }
-      const outPath = path.join(tmpDir, fileName);
-      zip.writeZip(outPath);
-      return outPath;
-    };
-
-    const zip1 = makeZip('Starlight_HUD_Overhaul_v2.1.0.zip', {
-      'manifest.json': JSON.stringify(
-        {
-          name: 'Starlight_HUD_Overhaul',
-          version_number: '2.1.0',
-          author: 'NovaCraft',
-          description: '重构游戏内 HUD 布局、高对比度雷达与自定义缩放参数（演示示例 Mod）。',
-          dependencies: game.engine === 'bepinex' ? ['BepInEx-BepInExPack-5.4.2100'] : [],
-        },
-        null,
-        2
-      ),
-      'game_balance.cfg': `; Modified by Starlight HUD Overhaul\n[Core]\nMaxPlayers=4\nHudScale=1.25\nCompassStyle=Minimal\n`,
-      'StarlightHUD/hud_layout.json': JSON.stringify({ theme: 'obsidian-amber', opacity: 0.92 }, null, 2),
-      'StarlightHUD/StarlightHUD.dll': '// simulated plugin binary payload',
-    });
-
-    const zip2 = makeZip('Coop_Expanded_Lobby_v1.4.2.zip', {
-      'manifest.json': JSON.stringify(
-        {
-          name: 'Coop_Expanded_Lobby',
-          version_number: '1.4.2',
-          author: 'OrbitWorks',
-          description: '解锁 16 人联机房间上限并调整平衡参数，与 HUD Mod 共享 game_balance.cfg 以演示冲突检测。',
-          dependencies: [],
-        },
-        null,
-        2
-      ),
-      'game_balance.cfg': `; Modified by Coop Expanded Lobby\n[Core]\nMaxPlayers=16\nHudScale=1.0\nLobbySyncRate=60\n`,
-      'CoopExpanded/lobby_rules.json': JSON.stringify({ maxPlayers: 16, dropIn: true }, null, 2),
-    });
-
-    const installed1 = await this.installLocalMod(gameId, zip1);
-    const installed2 = await this.installLocalMod(gameId, zip2);
-    return [installed1, installed2];
-  }
-
   // ==================== Mod Structure Normalization ====================
 
   private normalizeStagedLayout(
@@ -1809,10 +1768,12 @@ export class ModEngine {
       return installed;
     } catch (err) {
       const rawErr = err instanceof Error ? err.message : String(err);
+      const parsedFileIdMatch = rawErr.match(/NEXUS_FREE_USE_NXM\[fileId=(\d+)\]/);
+      const resolvedFileId = parsedFileIdMatch ? Number(parsedFileIdMatch[1]) : options.fileId;
       const nexusFilesUrl =
         item.source === 'nexus' && item.packageUrl
-          ? options.fileId
-            ? `${item.packageUrl}?tab=files&file_id=${options.fileId}`
+          ? resolvedFileId
+            ? `${item.packageUrl}?tab=files&file_id=${resolvedFileId}&nmm=1`
             : `${item.packageUrl}?tab=files`
           : item.packageUrl;
       const errInfo = buildDownloadErrorInfo(rawErr, nexusFilesUrl);
@@ -1821,9 +1782,16 @@ export class ModEngine {
       task.speedBytesPerSec = 0;
       task.error = errInfo.error;
       task.errorHint = errInfo.errorHint;
+      task.errorKind = errInfo.errorKind;
       task.fallbackUrl = errInfo.fallbackUrl;
-      task.message = errInfo.isNexusFreeGate ? '需前往 Nexus 网页触发下载' : '下载/安装出错（可断点续传）';
-      task.canRetry = !errInfo.isNexusFreeGate;
+      task.message =
+        errInfo.errorKind === 'missing-nexus-key'
+          ? '请先配置 Nexus Personal API Key'
+          : errInfo.errorKind === 'nexus-free-nxm'
+            ? '请在应用内官方下载页点击 Slow Download'
+            : '下载/安装出错（可断点续传）';
+      task.canRetry =
+        errInfo.errorKind !== 'missing-nexus-key' && errInfo.errorKind !== 'nexus-free-nxm';
       if (task.canRetry) {
         // Preserve retry job referencing the SAME taskId & destination path so .starpart + .starmeta.json resume seamlessly!
         this.retryJobs.set(taskId, () =>

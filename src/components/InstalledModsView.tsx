@@ -11,7 +11,6 @@ import {
   FileCode2,
   Compass,
   Upload,
-  FlaskConical,
   PackageOpen,
   Cpu,
   RefreshCw,
@@ -54,8 +53,6 @@ interface InstalledModsViewProps {
   onOpenExternal: (url: string) => void;
   onImportLocal: () => void;
   onGoDiscover: () => void;
-  onInstallDemoMods: () => void;
-  isInstallingDemo: boolean;
   onInstallFramework: (frameworkId: string) => void;
   onResolveDependencies: () => void;
   onCheckUpdates: () => void;
@@ -84,8 +81,6 @@ export const InstalledModsView: React.FC<InstalledModsViewProps> = ({
   onOpenExternal,
   onImportLocal,
   onGoDiscover,
-  onInstallDemoMods,
-  isInstallingDemo,
   onInstallFramework,
   onResolveDependencies,
   onCheckUpdates,
@@ -318,16 +313,6 @@ export const InstalledModsView: React.FC<InstalledModsViewProps> = ({
               >
                 <Upload className="w-4 h-4 text-[#52525B]" />
                 <span>导入本地压缩包</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onInstallDemoMods}
-                disabled={isInstallingDemo}
-                className="btn-tactile h-10 px-4 rounded-full bg-[#EFF6FF] hover:bg-[#DBEAFE] text-[#1D4ED8] font-medium text-[13px] flex items-center gap-2 cursor-pointer disabled:opacity-50"
-              >
-                <FlaskConical className="w-4 h-4" />
-                <span>{isInstallingDemo ? '生成中...' : '生成演示 Mod 体验'}</span>
               </button>
             </div>
           </div>

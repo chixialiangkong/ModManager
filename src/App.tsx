@@ -32,7 +32,8 @@ function cleanErrorMessage(err: unknown): string {
   return raw
     .replace(/^Error invoking remote method '[^']+':\s*/i, '')
     .replace(/^Error:\s*/i, '')
-    .replace(/^NEXUS_FREE_USE_NXM:\s*/i, '')
+    .replace(/^NEXUS_MISSING_API_KEY:\s*/i, '')
+    .replace(/^NEXUS_FREE_USE_NXM(?:\[fileId=\d+\])?:\s*/i, '')
     .trim();
 }
 
@@ -45,7 +46,6 @@ export const App: React.FC = () => {
   const [gameModal, setGameModal] = useState<'add' | 'edit' | null>(null);
   const [scanModalOpen, setScanModalOpen] = useState(false);
   const [isDeploying, setIsDeploying] = useState(false);
-  const [isInstallingDemo, setIsInstallingDemo] = useState(false);
   const [dragOver, setDragOver] = useState(false);
 
   // Frameworks, Dependencies, Updates states
@@ -114,7 +114,20 @@ export const App: React.FC = () => {
           toast.success(`Nexus 一键安装完成：${mod.name} v${mod.version}`);
         })
         .catch((err) => {
-          toast.error(`nxm:// 下载安装失败`, {
+          const raw = err instanceof Error ? err.message : String(err);
+          if (raw.includes('NEXUS_MISSING_API_KEY')) {
+            toast.warning('已捕获 nxm://，但尚未配置 Nexus Personal API Key', {
+              description:
+                '请打开 https://next.nexusmods.com/settings/api-keys 滑到页面最底部申请 Personal API Key，并粘贴到「系统与接口」保存。',
+              action: {
+                label: '申请 API Key',
+                onClick: () => starApi.openExternal('https://next.nexusmods.com/settings/api-keys'),
+              },
+              duration: 12000,
+            });
+            return;
+          }
+          toast.error('nxm:// 下载安装失败', {
             description: cleanErrorMessage(err),
             action: {
               label: '查看报错 / 续传',
@@ -274,23 +287,6 @@ export const App: React.FC = () => {
       });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleInstallDemoMods = async () => {
-    if (!activeGame) return;
-    setIsInstallingDemo(true);
-    try {
-      const mods = await starApi.installSampleDemoMods(activeGame.id);
-      await refreshState();
-      await refreshFrameworks(activeGame.id);
-      toast.success(`已生成并安装 ${mods.length} 个示例 Mod`, {
-        description: '它们共享 game_balance.cfg，可体验部署、冲突优先级、目标目录修改与前置补齐！',
-      });
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setIsInstallingDemo(false);
     }
   };
 
@@ -480,16 +476,29 @@ export const App: React.FC = () => {
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
       const cleanMsg = cleanErrorMessage(err);
-      if (rawMsg.includes('NEXUS_FREE_USE_NXM') && item.packageUrl) {
-        const filesUrl = options?.fileId
-          ? `${item.packageUrl}?tab=files&file_id=${options.fileId}`
-          : `${item.packageUrl}?tab=files`;
-        toast.warning(`Nexus 免费账号需通过网页触发下载：${item.name}`, {
+      if (rawMsg.includes('NEXUS_MISSING_API_KEY')) {
+        toast.warning('在 Nexus 内下载需先配置 Personal API Key', {
           description:
-            '请点击右侧按钮打开 Nexus 文件页 → 点 “Mod Manager Download”（已注册 nxm:// 会自动接管多线程下载），或下载 ZIP 后拖入窗口。',
+            '打开 https://next.nexusmods.com/settings/api-keys 一直滑到页面最底部申请 Personal API Key，填写到「系统与接口」后即可自动下载或捕获 nxm://。',
           action: {
-            label: '打开 Nexus 文件页',
-            onClick: () => starApi.openExternal(filesUrl),
+            label: '去 Nexus 申请 Key',
+            onClick: () => starApi.openExternal('https://next.nexusmods.com/settings/api-keys'),
+          },
+          duration: 12000,
+        });
+      } else if (rawMsg.includes('NEXUS_FREE_USE_NXM') && item.packageUrl) {
+        const fidMatch = rawMsg.match(/NEXUS_FREE_USE_NXM\[fileId=(\d+)\]/);
+        const fid = fidMatch ? Number(fidMatch[1]) : options?.fileId;
+        const filesUrl = fid
+          ? `${item.packageUrl}?tab=files&file_id=${fid}&nmm=1`
+          : `${item.packageUrl}?tab=files`;
+        void starApi.openNexusDownloadWindow(filesUrl, item.name);
+        toast.info(`已打开应用内 Nexus 官方下载页：${item.name}`, {
+          description:
+            '免费账号点击页面中的 “Slow Download” 后，小窗将自动关闭并立刻走内置多线程分片 + CDN 优选下载安装！',
+          action: {
+            label: '重新打开下载页',
+            onClick: () => starApi.openNexusDownloadWindow(filesUrl, item.name),
           },
           duration: 12000,
         });
@@ -695,8 +704,6 @@ export const App: React.FC = () => {
               onOpenExternal={(url) => starApi.openExternal(url)}
               onImportLocal={handleImportLocalMod}
               onGoDiscover={() => setActiveTab('discover')}
-              onInstallDemoMods={handleInstallDemoMods}
-              isInstallingDemo={isInstallingDemo}
               onInstallFramework={handleInstallFramework}
               onResolveDependencies={handleResolveDependencies}
               onCheckUpdates={handleCheckUpdates}
@@ -869,6 +876,7 @@ export const App: React.FC = () => {
           setActiveTab('settings');
         }}
         onOpenExternal={(url) => starApi.openExternal(url)}
+        onOpenNexusWindow={(url, title) => starApi.openNexusDownloadWindow(url, title)}
       />
 
       {/* In-App Local Folder & File Browser Modal (Browser Preview Mode) */}

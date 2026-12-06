@@ -6,6 +6,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  KeyRound,
   Loader2,
   Pause,
   RotateCcw,
@@ -24,6 +25,7 @@ interface DownloadsDrawerProps {
   onClose: () => void;
   onGoSettings?: () => void;
   onOpenExternal?: (url: string) => void;
+  onOpenNexusWindow?: (url: string, modTitle?: string) => void;
 }
 
 function formatSpeed(bps?: number): string {
@@ -40,6 +42,7 @@ export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({
   onClose,
   onGoSettings,
   onOpenExternal,
+  onOpenNexusWindow,
 }) => {
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -236,28 +239,70 @@ export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({
                         </p>
                       )}
                       <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
-                        {task.fallbackUrl && onOpenExternal && (
+                        {task.errorKind === 'missing-nexus-key' ? (
+                          <>
+                            {onOpenExternal && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenExternal('https://next.nexusmods.com/settings/api-keys')
+                                }
+                                className="btn-tactile h-7 px-3 rounded-full bg-[#0D0D0D] hover:bg-[#27272A] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span>申请 Personal API Key</span>
+                              </button>
+                            )}
+                            {onGoSettings && (
+                              <button
+                                type="button"
+                                onClick={onGoSettings}
+                                className="btn-tactile h-7 px-2.5 rounded-full bg-white hover:bg-[#FFE4E6] border border-[#FECDD3] text-[#9F1239] text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                              >
+                                <KeyRound className="w-3 h-3" />
+                                <span>前往设置填写</span>
+                              </button>
+                            )}
+                          </>
+                        ) : task.errorKind === 'nexus-free-nxm' && task.fallbackUrl ? (
                           <button
                             type="button"
-                            onClick={() => onOpenExternal(task.fallbackUrl!)}
+                            onClick={() =>
+                              onOpenNexusWindow
+                                ? onOpenNexusWindow(task.fallbackUrl!, task.modName)
+                                : onOpenExternal?.(task.fallbackUrl!)
+                            }
                             className="btn-tactile h-7 px-3 rounded-full bg-[#0D0D0D] hover:bg-[#27272A] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
                           >
                             <ExternalLink className="w-3 h-3" />
-                            <span>打开 Nexus 文件页</span>
+                            <span>打开应用内 Nexus 下载页</span>
                           </button>
+                        ) : (
+                          <>
+                            {task.fallbackUrl && onOpenExternal && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenExternal(task.fallbackUrl!)}
+                                className="btn-tactile h-7 px-3 rounded-full bg-[#0D0D0D] hover:bg-[#27272A] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span>打开 Nexus 文件页</span>
+                              </button>
+                            )}
+                            {task.canRetry && (
+                              <button
+                                type="button"
+                                onClick={() => handleResumeRetry(task)}
+                                disabled={isBusy}
+                                className="btn-tactile h-7 px-3 rounded-full bg-[#0D0D0D] hover:bg-[#27272A] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                <span>继续续传</span>
+                              </button>
+                            )}
+                          </>
                         )}
-                        {task.canRetry && (
-                          <button
-                            type="button"
-                            onClick={() => handleResumeRetry(task)}
-                            disabled={isBusy}
-                            className="btn-tactile h-7 px-3 rounded-full bg-[#0D0D0D] hover:bg-[#27272A] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                          >
-                            <RotateCcw className="w-3 h-3" />
-                            <span>继续续传</span>
-                          </button>
-                        )}
-                        {onGoSettings && (
+                        {task.errorKind !== 'missing-nexus-key' && onGoSettings && (
                           <button
                             type="button"
                             onClick={onGoSettings}

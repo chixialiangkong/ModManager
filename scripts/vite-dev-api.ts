@@ -143,9 +143,6 @@ export function starDevApiPlugin(): Plugin {
             case 'createSandboxForGame':
               result = eng.createSandboxForGame(args[0] as string);
               break;
-            case 'installSampleDemoMods':
-              result = await eng.installSampleDemoMods(args[0] as string);
-              break;
             case 'launchGame':
               result = eng.launchGame(args[0] as string);
               break;
@@ -278,7 +275,10 @@ export function starDevApiPlugin(): Plugin {
               result = eng.updateSettings(args[0] as Parameters<ModEngine['updateSettings']>[0]);
               break;
             case 'registerNxmProtocol':
-              result = eng.updateSettings({ nxmProtocolRegistered: Boolean(args[0]) }).nxmProtocolRegistered;
+              result = eng.updateSettings({
+                nxmProtocolRegistered: Boolean(args[0]),
+                nxmAutoRegisterOptOut: !args[0],
+              }).nxmProtocolRegistered;
               break;
             case 'runPreflightCheck':
               result = eng.runPreflightCheck(args[0] as string);

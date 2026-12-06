@@ -1005,7 +1005,7 @@ export class OnlineSourcesService {
   }> {
     if (!apiKey) {
       throw new Error(
-        'NEXUS_FREE_USE_NXM: 尚未配置 Nexus API Key，将为你打开 Nexus 文件下载页（下载 ZIP 后拖入窗口，或配置 API Key + nxm:// 自动接管）。'
+        'NEXUS_MISSING_API_KEY: 请先配置 Nexus Personal API Key（访问 https://next.nexusmods.com/settings/api-keys 滑到页面最底部申请），才能在应用内下载或自动接管 nxm:// 链接。'
       );
     }
 
@@ -1042,7 +1042,7 @@ export class OnlineSourcesService {
 
     if (linkRes.status === 403) {
       throw new Error(
-        'NEXUS_FREE_USE_NXM: Nexus 免费账号需通过网页点击 “Mod Manager Download” 触发 nxm:// 链接才能拉取下载；Premium 账号可直接应用内一键下载。'
+        `NEXUS_FREE_USE_NXM[fileId=${targetFileId}]: Nexus 免费账号需在官方页面点击 “Slow Download” 触发一次性下载授权；已自动为你打开应用内下载页，点击后将自动关闭并启动多线程下载。`
       );
     }
     if (!linkRes.ok) {

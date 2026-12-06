@@ -79,7 +79,6 @@ export interface StarAPI {
   updateGame: (gameId: string, patch: Partial<GameConfig>) => Promise<GameConfig>;
   deleteGame: (gameId: string) => Promise<void>;
   createSandboxForGame: (gameId: string) => Promise<{ installPath: string; executablePath: string }>;
-  installSampleDemoMods: (gameId: string) => Promise<InstalledMod[]>;
   launchGame: (gameId: string) => Promise<{
     launched: boolean;
     command: string;
@@ -171,6 +170,7 @@ export interface StarAPI {
   // Settings & Protocol
   updateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>;
   registerNxmProtocol: (register: boolean) => Promise<boolean>;
+  openNexusDownloadWindow: (targetUrl: string, modTitle?: string) => Promise<boolean>;
 
   // Native dialogs & shell
   pickDirectory: (title?: string, initialPath?: string) => Promise<string | null>;
@@ -230,7 +230,6 @@ const api: StarAPI = {
   updateGame: (gameId, patch) => ipcRenderer.invoke('game:update', gameId, patch),
   deleteGame: (gameId) => ipcRenderer.invoke('game:delete', gameId),
   createSandboxForGame: (gameId) => ipcRenderer.invoke('game:createSandbox', gameId),
-  installSampleDemoMods: (gameId) => ipcRenderer.invoke('game:installSamples', gameId),
   launchGame: (gameId) => ipcRenderer.invoke('game:launch', gameId),
 
   checkFrameworksForGame: (gameId) => ipcRenderer.invoke('framework:check', gameId),
@@ -279,6 +278,8 @@ const api: StarAPI = {
 
   updateSettings: (patch) => ipcRenderer.invoke('settings:update', patch),
   registerNxmProtocol: (register) => ipcRenderer.invoke('protocol:nxm', register),
+  openNexusDownloadWindow: (targetUrl, modTitle) =>
+    ipcRenderer.invoke('nexus:openDownloadWindow', targetUrl, modTitle),
 
   pickDirectory: (title, initialPath) => ipcRenderer.invoke('dialog:pickDir', title, initialPath),
   pickFiles: (options) => ipcRenderer.invoke('dialog:pickFiles', options),

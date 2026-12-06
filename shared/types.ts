@@ -200,6 +200,7 @@ export interface AppSettings {
   autoDeployOnInstall: boolean;
   nexusApiKey: string;
   nxmProtocolRegistered: boolean;
+  nxmAutoRegisterOptOut?: boolean;
   customFeeds: CustomFeedSource[];
   preferredView: 'list' | 'grid';
   cfPreferredEnabled?: boolean;
@@ -275,6 +276,7 @@ export interface DownloadTask {
   message?: string;
   error?: string;
   errorHint?: string;
+  errorKind?: 'missing-nexus-key' | 'nexus-free-nxm' | 'network' | 'generic';
   fallbackUrl?: string;
   createdAt: string;
 }

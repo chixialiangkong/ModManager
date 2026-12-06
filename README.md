@@ -1,64 +1,164 @@
 # Star_Modmanager
 
-通用多游戏 Windows 桌面端 Mod 管理器（Electron + React 19 + TypeScript + Tailwind CSS v4）。支持自动扫描本机游戏与官方高清海报、安全隔离式 Mod 部署、Thunderstore / Nexus Mods 免密钥在线浏览与内置中文翻译，以及应用内原生网络加速与多线程分片下载引擎。
+通用多游戏 Windows 桌面端 Mod 管理器（Electron 35 + React 19 + TypeScript + Tailwind CSS v4）。
 
-## 核心特性
+专为单机玩家打造：支持全平台游戏自动扫描与本地游戏导入、安全隔离部署与多方案切换、Thunderstore / Nexus Mods 免密钥浏览与内置中文翻译，原生内置 **Cloudflare 优选 IP + DoH 加密解析 + 多线程分片断点续传与 CDN 优选**，并配备 **启动体检 + 崩溃归因 + 50/50 二分法排错**。
 
-- **多引擎与安全隔离部署**
-  - 支持 Unity / BepInEx、Unreal Engine（`~mods` / UE4SS）、Bethesda（`Data` / SKSE / SFSE）、RE Engine 及通用游戏规则。
-  - 支持硬链接（同盘零空间占用）、符号链接与安全复制三种部署策略，支持一键纯净还原与多方案（Profile）切换。
-  - 文件冲突可视化检测、拖拽调整加载优先级、前置依赖检查与 50/50 二分法崩溃定位排查。
-- **游戏库自动扫描与海报检索**
-  - 自动扫描 Steam、Epic、Xbox、GOG 及本地自定义游戏目录，自动识别引擎类型与启动程序。
-  - 支持中英文游戏名检索官方高清横版 Hero 海报（Steam / SteamGridDB / 百度百科英文名辅助匹配）。
-- **在线模组库与内置中文翻译**
-  - **Thunderstore** 极速分块加载与分类筛选。
-  - **Nexus Mods** 免 API Key 直接通过公开 GraphQL v2 浏览全库、搜索与查看文件列表；绑定 Personal API Key 或注册 `nxm://` 协议后可应用内一键下载安装。
-  - 内置批量中文翻译与持久化本地缓存，支持直接输入中文关键词自动译为英文检索 Nexus Mods。
-- **应用内原生网络加速与多线程下载引擎**（无需管理员权限 / 无需改系统 Hosts）
-  - **Cloudflare 优选 IP**：参考 CloudflareSpeedTest 思路，并发探测全球 Anycast 边缘节点、校验 Nexus SNI 连通性与真实吞吐并自动选用最优节点，同时支持导出 Hosts 规则。
-  - **DoH（DNS-over-HTTPS）加密解析**：内置阿里公共 DNS（国内推荐）、腾讯 DNSPod、Cloudflare（可配合优选 IP）、Google 与自定义 DoH，桌面端同步启用 Chromium 内置安全 DNS。
-  - **多线程分片下载 + 断点续传 + CDN 优选**：参考 aria2 思路，原生支持 HTTP `206` Range 工作窃取式多线程并发分片（1~16 线程）、`.starpart` / `.starmeta.json` 原子磁盘断点续传、失败自动重试与 Nexus 多 CDN 镜像并发竞速及故障转移。
+---
 
-## 快速开始
+## 目录
+
+- [安装与启动](#安装与启动)
+- [如何申请并配置 Nexus Personal API Key](#如何申请并配置-nexus-personal-api-key)
+- [从 Nexus Mods / Thunderstore 下载安装 Mod](#从-nexus-mods--thunderstore-下载安装-mod)
+- [游戏库扫描与导入本地自定义游戏](#游戏库扫描与导入本地自定义游戏)
+- [网络加速三件套与多线程分片下载](#网络加速三件套与多线程分片下载)
+- [安全部署、冲突管理与故障排查](#安全部署冲突管理与故障排查)
+- [本地开发与打包命令](#本地开发与打包命令)
+
+---
+
+## 安装与启动
+
+前往本仓库右侧 **[Releases](https://github.com/chixialiangkong/ModManager/releases)** 页面下载最新版本：
+
+- **`Star_Modmanager-Setup-1.0.0.exe`（推荐 · 标准安装版）**：支持自定义安装目录、创建桌面快捷方式与自动注册 `nxm://` 协议。
+- **`Star_Modmanager-1.0.0-Portable.exe`（免安装便携版）**：单文件双击即用，同样会在启动时自动注册 `nxm://` 协议。
+
+---
+
+## 如何申请并配置 Nexus Personal API Key
+
+> **说明**：不填 API Key 也可以直接免费浏览 Nexus Mods 全库、使用中文翻译和查看文件列表；但如需在应用内下载或通过 `nxm://` 接管 Nexus 下载，必须先配置一次你的 **Personal API Key**（仅保存在本机，不会上传到任何第三方服务器）。
+
+### 申请步骤（注意不要选错！）
+
+1. 登录 Nexus Mods 官网后，打开 API Key 管理页：
+   👉 **https://next.nexusmods.com/settings/api-keys**
+2. 页面上方会列出 `Kortex Mod Manager`、`Mod Organizer 2`、`Automaton`、`ME3Tweaks Mod Manager` 等一长串**第三方软件专用 Key** —— **这些都不要选！**
+3. **一直往下滑到页面最底部**，找到独立区块 **`Personal API Key`**（个人 API 密钥）。
+4. 点击底部的 **`Request an API key`** 生成密钥，然后点击 **`Copy`** 复制。
+5. 打开 `Star_Modmanager` → 点击最左侧底部图标进入 **「系统与接口」** → 找到 **「Nexus Mods 接口与协议关联」**：
+   - 将刚刚复制的密钥粘贴到 **Personal API Key** 输入框；
+   - 点击 **「保存并验证」**，看到绿色提示 `已连接账号：xxx (Free / Premium)` 即配置成功！
+
+---
+
+## 从 Nexus Mods / Thunderstore 下载安装 Mod
+
+### 1. Nexus Mods 免费账号（Free）—— 自动注册 `nxm://` + 应用内小窗自动捕获
+
+`Star_Modmanager` 桌面端在**启动时会自动注册系统 `nxm://` 协议**（无需手动去设置里开开关），并针对 Nexus 免费账号做了极简半自动闭环：
+
+1. 在左侧栏切换到 **「在线模组库」** → 选择 **「Nexus Mods」**（可点右上角 **「中文翻译」** 一键汉化卡片与简介，支持直接输入中文关键词搜索英文 Mod，例如搜 `拖拉机` 自动匹配 `Tractor`）。
+2. 点击任意 Mod 的 **「一键安装」**（若尚未填写 Personal API Key，软件会弹窗提示并给出直达申请链接）。
+3. 免费账号会自动弹出 **应用内 Nexus 官方下载小窗**（自动定位到该 Mod 的文件下载页，首次登录一次后自动保存登录态，无需切外部浏览器）：
+   - 在官方页面中点击 **`Slow Download`**（慢速下载）；
+   - 官方页面触发 `nxm://` 授权后，**小窗会自动捕获并关闭**，立即唤起主界面并走内置 **8 线程 HTTP 206 分片 + 断点续传 + 多 CDN 镜像优选引擎** 全自动下载、智能识别目录并安装部署！
+4. **同样支持外部浏览器唤起**：如果你平时习惯在 Chrome / Edge 浏览 Nexus 网页，直接点击页面上的 **`Mod Manager Download`**，也会自动唤起 `Star_Modmanager` 并接管高速下载。
+
+### 2. Nexus Mods 会员账号（Premium）
+
+绑定 Personal API Key 后，应用内点击 **「一键安装」** 会直接向 Nexus API 请求全部 CDN 区域镜像节点，自动竞速挑选最快节点并全自动多线程下载安装，全程无需打开下载页。
+
+### 3. Thunderstore 模组库（完全免费免密钥）
+
+适用于《Lethal Company 致命公司》《Valheim 英灵神殿》《Risk of Rain 2》等社区游戏，无需任何 API Key，点击 **「一键安装」** 直接多线程下载并自动补齐前置依赖。
+
+### 4. 本地 Mod 压缩包 / 文件夹导入
+
+- 直接将 `.zip` 压缩包、`.pak` / `.dll` 单文件或整个解压后的 Mod 文件夹**拖进窗口**即可自动识别结构并安装；
+- 也可点击游戏横幅下方的 **「导入 Mod」** 手动选择本地文件。
+
+---
+
+## 游戏库扫描与导入本地自定义游戏
+
+### 自动扫描全平台游戏
+点击左侧游戏库顶部的 **「扫描」** 按钮，自动检测本机安装的 **Steam、Epic、Xbox、GOG** 游戏，一键勾选导入并自动匹配官方高清横版 Hero 海报与对应 Mod 引擎规则。
+
+### 导入本地非 Steam / 自定义游戏
+点击游戏库顶部的 **`+`** 按钮：
+1. **选择游戏目录与主程序（`.exe`）**：选定游戏根目录后，软件会自动扫描识别启动 `.exe`、引擎类型（Unity / BepInEx、Unreal `~mods`、Bethesda `Data`、RE Engine 或通用规则）与默认 Mod 目录；
+2. **自动匹配官方高清海报**：输入中文或英文游戏名点击 **「搜官方海报」**（整合 Steam / SteamGridDB / 百度百科英文名辅助检索，连国游及非 Steam 单机也能快速搜到高清横版 Hero 海报），也支持直接上传本地图片作为封面；
+3. **启动游戏说明**：Steam 游戏会通过标准 `steam://rungameid/<AppID>` 唤起（若 Steam 未开会自动启动 Steam），本地独立游戏则直接拉起游戏主程序。
+
+---
+
+## 网络加速三件套与多线程分片下载
+
+进入左侧最底部 **「系统与接口」** → **「网络加速与多线程下载引擎」**，全部能力均在**应用内直连生效，无需管理员权限、无需修改系统 Hosts**，线路异常时自动回退系统代理/默认网络：
+
+1. **Cloudflare 优选 IP（参考 CloudflareSpeedTest 思路）**
+   - 点击 **「一键测速优选」**，并发探测全球 Cloudflare Anycast 边缘节点，自动过滤不支持 Nexus SNI 的无效段，实测延迟与真实下载速度后自动选用最优节点（加速 Nexus Mods / Thunderstore / 海报节点）。
+   - 支持 **「测 Nexus 连通」** 实时验证，并提供 **「复制 Hosts」** 供外部浏览器同步享用。
+2. **DoH 加密解析辅助（DNS-over-HTTPS）**
+   - 防止运营商 DNS 污染与劫持，为非 Cloudflare 的下载 CDN、GitHub 框架发布源、Steam 海报节点提供加密直连解析；桌面端同步启用 Chromium 内置安全 DNS。
+   - 内置 **阿里公共 DNS DoH（国内推荐）**、**腾讯 DNSPod DoH**、**Cloudflare DoH（可配合优选 IP）**、**Google DoH** 及 **自定义 DoH URL**，支持一键连通测试。
+3. **多线程分片下载 + 断点续传 + CDN 优选（原生 aria2 思路）**
+   - 支持 `1 / 4 / 8 / 12 / 16` 线程（默认 `8 线程`）工作窃取式 `HTTP 206 Range` 并发分片下载；
+   - 实时持久化分片断点进度（`.starpart` / `.starmeta.json`），手动暂停、断网或超时失败零丢失，点击队列中的 **「继续续传」** 即可无缝恢复；
+   - Nexus 返回多区域 CDN 节点时自动并发 `64 KB` 竞速挑最快节点，单节点故障自动切换备用节点；
+   - 点击 **「测试多线程下载」** 可实测本地网络下的 HTTP 206 分片下载速度与 ZIP 完整性校验。
+
+---
+
+## 安全部署、冲突管理与故障排查
+
+### 安全隔离部署与多方案（Profile）
+- **三种部署方式**：硬链接（推荐 · 同盘零额外空间占用）、符号链接（支持跨盘符）、安全备份复制；原版被覆盖文件自动备份，支持 **「纯净还原」** 一键恢复无 Mod 状态。
+- **多方案管理**：可在左侧 **「方案管理」** 创建多套独立配置（如“联机方案”“单人画质方案”“原版纯净”），随时一键切换并同步生效。
+- **单 Mod 目标目录自定义**：在已安装列表中点击单个 Mod 即可查看文件清单，或覆盖其部署目标子目录（如游戏根目录、`BepInEx/patchers`、`Content/Paks/LogicMods` 等）。
+
+### 冲突检测与加载优先级
+切换到左侧 **「冲突检测」**（三角形图标）：
+- 自动扫描所有已启用 Mod 之间的同名文件覆盖冲突，高亮展示当前生效的赢家 Mod；
+- 在 Mod 列表中调整加载顺序（排在下方/后方的优先级更高），轻松解决材质与配置覆盖问题。
+
+### 崩溃诊断与 50/50 二分法排错
+装完 Mod 进游戏闪退或报错时，切换到左侧 **「崩溃诊断」**（脉冲图标）：
+1. **启动前环境体检**：一键检查游戏目录读写权限、主程序完整性、Visual C++ 2015–2022 运行库、DirectX 组件、核心框架（BepInEx / UE4SS / REFramework 等）、已部署文件完整性与缺失前置依赖，给出 `0~100` 健康分与一键修复入口。
+2. **崩溃日志自动分析**：自动发现游戏目录中的引擎崩溃日志（也支持手动导入或粘贴日志文本），按规则自动归因并列出高嫌疑 Mod。
+3. **50/50 二分法查坏 Mod**：自动锁定核心前置框架不动，将剩余 Mod 对半分组部署测试——每轮反馈“崩溃”或“正常”，哪怕装了 100 个 Mod 也只需最多 7 轮即可精准锁定坏 Mod，排查完可一键禁用元凶或恢复全部原始状态。
+4. **下载出错诊断**：下载或安装异常时，右上角下载队列图标自动亮起红底 **`失败`** 徽章，点开抽屉即可查看完整报错原因、中文排障建议以及一键 **「继续续传 / 打开应用内下载页 / 网络加速设置 / 复制报错」** 快捷按钮。
+
+---
+
+## 本地开发与打包命令
 
 ### 环境要求
-
 - Node.js 20+
 - Windows 10 / 11 (x64)
 
-### 本地开发与运行
+### 常用命令
 
 ```bash
 # 安装依赖
 npm install
 
-# 构建并启动桌面客户端
+# 构建并启动 Electron 桌面客户端
 npm start
 
-# 仅启动前端 Vite 开发服务（附带本地 API）
+# 仅启动前端 Vite 开发服务（含本地模拟 API）
 npm run dev:renderer
 
-# 类型检查
+# TypeScript 类型检查
 npm run typecheck
-```
 
-### 打包 Windows 安装包与便携版
-
-```bash
+# 打包 Windows 安装版（NSIS）与免安装便携版（Portable）
 npm run pack:exe
 ```
 
 打包产物输出至 `release/` 目录：
-- `Star_Modmanager-Setup-1.0.0.exe`（NSIS 标准安装程序）
-- `Star_Modmanager-1.0.0-Portable.exe`（免安装单文件便携版）
+- `release/Star_Modmanager-Setup-1.0.0.exe`（NSIS 安装版）
+- `release/Star_Modmanager-1.0.0-Portable.exe`（免安装便携版）
 - `release/win-unpacked/Star_Modmanager.exe`（绿色解压直开版）
 
 ## 技术栈
 
-- **桌面端**：Electron 35 + esbuild
+- **桌面端**：Electron 35 + esbuild + electron-builder
 - **前端界面**：React 19 + TypeScript + Tailwind CSS v4 + Vite 6 + Lucide Icons + Sonner
-- **核心引擎**：Node.js 原生 `https` / `fs`（多线程 Range 分片、DoH 解析、Cloudflare 边缘探测、硬链接部署、`adm-zip`）
+- **核心引擎**：Node.js 原生 `https` / `fs`（HTTP 206 多线程分片与断点续传、DoH 加密解析、Cloudflare Anycast 测速、硬链接部署、`adm-zip`）
 
 ## License
 

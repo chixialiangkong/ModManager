@@ -801,7 +801,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           <div className="space-y-2.5">
             <label className="block text-[12px] font-semibold text-[#52525B]">
-              Personal API Key（仅保存在本机，用于拉取 Nexus 模组目录与下载链接）
+              Personal API Key（打开上方链接后一直滑到页面最底部找 “Personal API Key”，不要选上方第三方软件 Key；仅保存在本机）
             </label>
             <div className="flex items-center gap-2">
               <input
@@ -845,10 +845,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div>
               <div className="text-[13.5px] font-semibold text-[#0D0D0D] flex items-center gap-1.5">
                 <Link className="w-4 h-4 text-[#2563EB]" />
-                <span>浏览器 nxm:// 一键安装协议处理</span>
+                <span>nxm:// 自动协议注册与应用内捕获</span>
               </div>
               <p className="mt-1 text-[12px] text-[#71717A]">
-                注册后，在 Nexus Mods 网页点击“Mod Manager Download”将自动唤起 Star_Modmanager 下载安装。
+                桌面端启动时自动注册 nxm:// 协议；在应用内小窗或外部浏览器点击 Nexus 的 “Slow Download / Mod Manager Download” 时自动接管并启动多线程分片 + CDN 优选下载安装。
               </p>
             </div>
             <button

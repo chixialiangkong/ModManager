@@ -73,7 +73,6 @@ const webFallbackAPI: StarAPI = {
   updateGame: (gameId, patch) => rpc('updateGame', gameId, patch),
   deleteGame: (gameId) => rpc('deleteGame', gameId),
   createSandboxForGame: (gameId) => rpc('createSandboxForGame', gameId),
-  installSampleDemoMods: (gameId) => rpc('installSampleDemoMods', gameId),
   launchGame: (gameId) => rpc('launchGame', gameId),
 
   checkFrameworksForGame: (gameId) => rpc('checkFrameworksForGame', gameId),
@@ -115,6 +114,10 @@ const webFallbackAPI: StarAPI = {
 
   updateSettings: (patch) => rpc('updateSettings', patch),
   registerNxmProtocol: (register) => rpc('registerNxmProtocol', register),
+  openNexusDownloadWindow: async (targetUrl) => {
+    window.open(targetUrl, '_blank', 'noopener,noreferrer');
+    return true;
+  },
 
   pickDirectory: async (title, initialPath) => {
     const picked = await openInAppPicker({

@@ -59,7 +59,122 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let mainWindow: BrowserWindow | null = null;
+let nexusDownloadWindow: BrowserWindow | null = null;
 let engine: ModEngine;
+
+function registerNxmProtocolClient(): boolean {
+  try {
+    if (process.defaultApp && process.argv.length >= 2) {
+      return app.setAsDefaultProtocolClient('nxm', process.execPath, [
+        path.resolve(process.argv[1]),
+      ]);
+    }
+    return app.setAsDefaultProtocolClient('nxm');
+  } catch {
+    return false;
+  }
+}
+
+function unregisterNxmProtocolClient(): boolean {
+  try {
+    if (process.defaultApp && process.argv.length >= 2) {
+      return app.removeAsDefaultProtocolClient('nxm', process.execPath, [
+        path.resolve(process.argv[1]),
+      ]);
+    }
+    return app.removeAsDefaultProtocolClient('nxm');
+  } catch {
+    return false;
+  }
+}
+
+function openInAppNexusDownloadWindow(targetUrl: string, modTitle?: string): boolean {
+  if (!/^https:\/\/([a-z0-9-]+\.)?nexusmods\.com\//i.test(targetUrl)) {
+    shell.openExternal(targetUrl);
+    return false;
+  }
+
+  const iconPath = path.join(__dirname, '..', 'build', 'icon.ico');
+  const titleLabel = modTitle
+    ? `Nexus 官方下载页 · ${modTitle}（点击 Slow Download 后自动关闭并接管多线程下载）`
+    : 'Nexus 官方下载页（点击 Slow Download 后自动关闭并接管多线程下载）';
+
+  if (nexusDownloadWindow && !nexusDownloadWindow.isDestroyed()) {
+    nexusDownloadWindow.setTitle(titleLabel);
+    nexusDownloadWindow.loadURL(targetUrl);
+    if (nexusDownloadWindow.isMinimized()) nexusDownloadWindow.restore();
+    nexusDownloadWindow.focus();
+    return true;
+  }
+
+  nexusDownloadWindow = new BrowserWindow({
+    width: 1120,
+    height: 760,
+    minWidth: 820,
+    minHeight: 560,
+    title: titleLabel,
+    backgroundColor: '#FFFFFF',
+    autoHideMenuBar: true,
+    icon: fs.existsSync(iconPath) ? iconPath : undefined,
+    webPreferences: {
+      partition: 'persist:nexus-web',
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  // Use clean Chromium user-agent without Electron token for smooth Nexus login compatibility
+  const cleanUa = nexusDownloadWindow.webContents
+    .getUserAgent()
+    .replace(/\s*Electron\/[\d.]+/i, '');
+  nexusDownloadWindow.webContents.setUserAgent(cleanUa);
+
+  const captureNxm = (rawUrl: string): boolean => {
+    if (!rawUrl.toLowerCase().startsWith('nxm://')) return false;
+    forwardNxmUrl(rawUrl);
+    if (nexusDownloadWindow && !nexusDownloadWindow.isDestroyed()) {
+      nexusDownloadWindow.close();
+    }
+    return true;
+  };
+
+  nexusDownloadWindow.webContents.on('will-navigate', (event, url) => {
+    if (captureNxm(url)) {
+      event.preventDefault();
+    }
+  });
+
+  nexusDownloadWindow.webContents.on('will-redirect', (event, url) => {
+    if (captureNxm(url)) {
+      event.preventDefault();
+    }
+  });
+
+  nexusDownloadWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (captureNxm(url)) {
+      return { action: 'deny' };
+    }
+    if (/^https:\/\/([a-z0-9-]+\.)?nexusmods\.com\//i.test(url)) {
+      nexusDownloadWindow?.loadURL(url);
+      return { action: 'deny' };
+    }
+    shell.openExternal(url);
+    return { action: 'deny' };
+  });
+
+  nexusDownloadWindow.on('page-title-updated', (e) => {
+    e.preventDefault();
+    nexusDownloadWindow?.setTitle(titleLabel);
+  });
+
+  nexusDownloadWindow.on('closed', () => {
+    nexusDownloadWindow = null;
+  });
+
+  nexusDownloadWindow.loadURL(targetUrl);
+  return true;
+}
 
 function parseNxmUrl(rawUrl: string): NxmIncomingEvent | null {
   try {
@@ -157,7 +272,6 @@ function registerIpcHandlers(): void {
   ipcMain.handle('game:update', (_e, gameId, patch) => engine.updateGame(gameId, patch));
   ipcMain.handle('game:delete', (_e, gameId) => engine.deleteGame(gameId));
   ipcMain.handle('game:createSandbox', (_e, gameId) => engine.createSandboxForGame(gameId));
-  ipcMain.handle('game:installSamples', (_e, gameId) => engine.installSampleDemoMods(gameId));
   ipcMain.handle('game:launch', async (_e, gameId) => {
     const res = engine.launchGame(gameId);
     if (res.launchMode === 'steam' && res.steamUrl) {
@@ -266,12 +380,16 @@ function registerIpcHandlers(): void {
     return updated;
   });
   ipcMain.handle('protocol:nxm', (_e, register: boolean) => {
-    const ok = register
-      ? app.setAsDefaultProtocolClient('nxm')
-      : app.removeAsDefaultProtocolClient('nxm');
-    engine.updateSettings({ nxmProtocolRegistered: register ? ok : false });
-    return ok;
+    const ok = register ? registerNxmProtocolClient() : unregisterNxmProtocolClient();
+    engine.updateSettings({
+      nxmProtocolRegistered: register ? ok : false,
+      nxmAutoRegisterOptOut: !register,
+    });
+    return register ? ok : true;
   });
+  ipcMain.handle('nexus:openDownloadWindow', (_e, targetUrl: string, modTitle?: string) =>
+    openInAppNexusDownloadWindow(targetUrl, modTitle)
+  );
 
   // Native Dialogs & Shell
   ipcMain.handle('dialog:pickDir', async (_e, title?: string, initialPath?: string) => {
@@ -400,7 +518,17 @@ if (!gotLock) {
     });
 
     registerIpcHandlers();
-    applyElectronHostDoh(engine.getState().settings);
+    const initialSettings = engine.getState().settings;
+    applyElectronHostDoh(initialSettings);
+
+    // Automatically register nxm:// protocol on desktop startup unless explicitly opted out by user
+    if (!initialSettings.nxmAutoRegisterOptOut) {
+      const registered = registerNxmProtocolClient();
+      if (registered && !initialSettings.nxmProtocolRegistered) {
+        engine.updateSettings({ nxmProtocolRegistered: true });
+      }
+    }
+
     createWindow();
 
     const initialNxm = process.argv.find((a) => a.startsWith('nxm://'));
