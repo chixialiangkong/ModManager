@@ -46,6 +46,7 @@ import {
   analyzeCrashLogContent,
   decodeProcessExitCode,
   discoverCrashLogsForGame,
+  readCrashLogSmart,
   runLaunchPreflight,
 } from './crashDiagnostics';
 import {
@@ -136,6 +137,30 @@ export interface ModEngineHooks {
   onProcessCrash?: (alert: ProcessCrashAlert) => void;
   onCfTestProgress?: (progress: import('../../shared/types').CloudflareTestProgress) => void;
   onInstallPrompt?: (prompt: PendingModInstallPrompt) => void;
+}
+
+function isWindowsConsoleSubsystemExe(filePath: string): boolean {
+  if (process.platform !== 'win32' || !/\.exe$/i.test(filePath)) return false;
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const dos = Buffer.alloc(64);
+    if (fs.readSync(fd, dos, 0, 64, 0) < 64 || dos.readUInt16LE(0) !== 0x5a4d) return false;
+    const peOffset = dos.readUInt32LE(60);
+    const peBuf = Buffer.alloc(96);
+    if (fs.readSync(fd, peBuf, 0, 96, peOffset) < 94 || peBuf.readUInt32LE(0) !== 0x4550) return false;
+    return peBuf.readUInt16LE(24 + 68) === 3;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 function uid(prefix: string): string {
@@ -4007,9 +4032,9 @@ export class ModEngine {
 
     const args = game.launchArgs ? game.launchArgs.split(/\s+/).filter(Boolean) : [];
     const isScript = /\.(bat|cmd)$/i.test(exeAbs);
+    const isConsoleExe = !isScript && isWindowsConsoleSubsystemExe(exeAbs);
     const workDir = path.dirname(exeAbs) || game.installPath;
     const launchedAt = Date.now();
-    const useDetachedConsole = Boolean(detectedLoader);
     if (isScript && [exeAbs, ...args].some(arg => /["%&|<>^!\r\n]/.test(arg))) {
       throw new Error('启动脚本路径或参数包含命令解释器特殊字符，请改用游戏的可执行文件。');
     }
@@ -4021,12 +4046,39 @@ export class ModEngine {
           windowsHide: false,
           stdio: 'ignore',
         })
-      : spawn(exeAbs, args, {
-          cwd: workDir,
-          detached: useDetachedConsole,
-          windowsHide: false,
-          stdio: 'ignore',
-        });
+      : isConsoleExe
+        ? // Windows Console-subsystem loaders (SMAPI, tModLoader, ModEngine 2, etc.) require a real
+          // interactive console buffer (not libuv's DETACHED_PROCESS / NUL std handles, which crashes .NET Console.Title
+          // with IOException 0x80070006!). Start-Process -PassThru -Wait allocates a real Windows console AND preserves ExitCode.
+          spawn(
+            'powershell.exe',
+            [
+              '-NoProfile',
+              '-NonInteractive',
+              '-WindowStyle',
+              'Hidden',
+              '-Command',
+              "$exe = $env:STAR_LAUNCH_EXE; $cwd = $env:STAR_LAUNCH_CWD; if ($env:STAR_LAUNCH_ARGS_JSON) { [string[]]$argList = ConvertFrom-Json $env:STAR_LAUNCH_ARGS_JSON; $p = Start-Process -FilePath $exe -ArgumentList $argList -WorkingDirectory $cwd -PassThru -Wait } else { $p = Start-Process -FilePath $exe -WorkingDirectory $cwd -PassThru -Wait }; if ($null -eq $p) { exit 1 }; exit $p.ExitCode",
+            ],
+            {
+              cwd: workDir,
+              detached: false,
+              windowsHide: true,
+              stdio: 'ignore',
+              env: {
+                ...process.env,
+                STAR_LAUNCH_EXE: exeAbs,
+                STAR_LAUNCH_CWD: workDir,
+                STAR_LAUNCH_ARGS_JSON: args.length > 0 ? JSON.stringify(args) : '',
+              },
+            }
+          )
+        : spawn(exeAbs, args, {
+            cwd: workDir,
+            detached: false,
+            windowsHide: false,
+            stdio: 'ignore',
+          });
 
     await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
     const processIds = this.runningGames.get(gameId) ?? new Set<number>();
@@ -4040,10 +4092,7 @@ export class ModEngine {
     if (isScript) {
       child.unref();
     } else {
-      if (useDetachedConsole) {
-        child.unref();
-      }
-      // Real-time crash watchdog: detect rapid non-zero exit codes (e.g. 0xC0000005 / 0xC0000135)
+      // Real-time crash watchdog: detect rapid non-zero exit codes (e.g. 0xC0000005 / 0xC0000135 / 0xE0434352)
       child.on('exit', (code) => {
         const elapsed = Date.now() - launchedAt;
         if (typeof code === 'number' && code !== 0 && elapsed < 25_000) {
@@ -4081,7 +4130,7 @@ export class ModEngine {
 
   discoverCrashLogs(gameId: string): DiscoveredCrashLog[] {
     const game = this.getGameOrThrow(gameId);
-    return discoverCrashLogsForGame(game);
+    return discoverCrashLogsForGame(game, this.userDataDir);
   }
 
   analyzeCrashLogFile(gameId: string, filePath: string): CrashLogAnalysis {
@@ -4090,13 +4139,15 @@ export class ModEngine {
       throw new Error(`崩溃日志文件不存在：${filePath}`);
     }
     const stat = fs.statSync(filePath);
-    const content = fs.readFileSync(filePath, 'utf-8');
+    const { content, sizeBytes } = readCrashLogSmart(filePath);
     const mods = this.state.modsByGame[gameId] ?? [];
-    return analyzeCrashLogContent(content, mods, {
+    const result = analyzeCrashLogContent(content, mods, {
       fileName: path.basename(filePath),
       filePath,
       fileModifiedAt: stat.mtime.toISOString(),
     });
+    result.fileSizeBytes = sizeBytes;
+    return result;
   }
 
   analyzeCrashLogText(gameId: string, rawText: string, label = '粘贴的崩溃日志'): CrashLogAnalysis {
@@ -4107,18 +4158,15 @@ export class ModEngine {
 
   generateSampleCrashLog(gameId: string): CrashLogAnalysis {
     const game = this.getGameOrThrow(gameId);
-    if (!game.installPath || !fs.existsSync(game.installPath)) {
-      this.createSandboxForGame(gameId);
-    }
     const mods = this.state.modsByGame[gameId] ?? [];
     const targetMod = mods.find((m) => !m.isFramework) ?? mods[0];
     const suspectName = targetMod?.name ?? 'Starlight HUD Overhaul';
     const suspectDll =
       targetMod?.files.find((f) => /\.dll$/i.test(f))?.split('/').pop() ?? 'StarlightHUD.dll';
 
-    const logDir = path.join(game.installPath, 'BepInEx');
+    const logDir = path.join(this.userDataDir, 'sample-logs', gameId);
     fs.mkdirSync(logDir, { recursive: true });
-    const logPath = path.join(logDir, 'LogOutput.log');
+    const logPath = path.join(logDir, 'Sample_Crash_LogOutput.log');
 
     const sampleText = [
       `[Message:   BepInEx] BepInEx 5.4.21.0 - ${game.name}`,
@@ -4133,7 +4181,7 @@ export class ModEngine {
     ].join('\n');
 
     fs.writeFileSync(logPath, sampleText, 'utf-8');
-    this.addLog('info', `已生成模拟崩溃日志：BepInEx/LogOutput.log`, logPath);
+    this.addLog('info', `已生成模拟崩溃日志：Sample_Crash_LogOutput.log`, logPath);
     this.emitState();
     return this.analyzeCrashLogFile(gameId, logPath);
   }

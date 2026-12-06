@@ -416,7 +416,7 @@ export interface CrashLogAnalysis {
   filePath?: string;
   fileModifiedAt?: string;
   fileSizeBytes: number;
-  logFormat: 'bepinex' | 'unity' | 'unreal' | 'bethesda' | 'reframework' | 'generic';
+  logFormat: 'bepinex' | 'unity' | 'unreal' | 'bethesda' | 'reframework' | 'smapi' | 'winevent' | 'generic';
   analyzedAt: string;
   summary: string;
   findings: CrashSignatureMatch[];

@@ -67,6 +67,8 @@ const LOG_FORMAT_LABELS: Record<CrashLogAnalysis['logFormat'], string> = {
   unreal: 'Unreal',
   bethesda: 'Bethesda',
   reframework: 'REFramework',
+  smapi: 'SMAPI',
+  winevent: '系统事件',
   generic: '通用日志',
 };
 
@@ -121,15 +123,32 @@ export const CrashDiagnosticsView: React.FC<CrashDiagnosticsViewProps> = ({
     }
   }, [game.id, onNotify]);
 
-  const loadLogs = useCallback(async () => {
-    setScanningLogs(true);
-    try {
-      const list = await starApi.discoverCrashLogs(game.id);
-      setDiscoveredLogs(list);
-    } finally {
-      setScanningLogs(false);
-    }
-  }, [game.id]);
+  const loadLogs = useCallback(
+    async (autoAnalyzeLatest = false) => {
+      setScanningLogs(true);
+      try {
+        const list = await starApi.discoverCrashLogs(game.id);
+        setDiscoveredLogs(list);
+        if (autoAnalyzeLatest && list.length > 0) {
+          setAnalyzing(true);
+          setPasteMode(false);
+          try {
+            const res = await starApi.analyzeCrashLogFile(game.id, list[0].filePath);
+            setAnalysis(res);
+          } catch (err) {
+            onNotify('error', `解析日志失败：${err instanceof Error ? err.message : String(err)}`);
+          } finally {
+            setAnalyzing(false);
+          }
+        }
+      } catch (err) {
+        onNotify('error', `扫描崩溃日志失败：${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setScanningLogs(false);
+      }
+    },
+    [game.id, onNotify]
+  );
 
   const loadBisect = useCallback(async () => {
     try {
@@ -199,7 +218,10 @@ export const CrashDiagnosticsView: React.FC<CrashDiagnosticsViewProps> = ({
     try {
       const files = await starApi.pickFiles({
         title: '选择游戏崩溃日志或加载器日志文件',
-        filters: [{ name: '日志文件', extensions: ['log', 'txt', 'xml'] }],
+        filters: [
+          { name: '日志文件', extensions: ['log', 'txt', 'xml', 'runtime-xml', 'rpt', 'crash', 'json', 'md'] },
+          { name: '所有文件', extensions: ['*'] },
+        ],
         multi: false,
       });
       if (files[0]) await handleAnalyzeFile(files[0]);
@@ -349,7 +371,12 @@ export const CrashDiagnosticsView: React.FC<CrashDiagnosticsViewProps> = ({
               <button
                 key={t.id}
                 type="button"
-                onClick={() => setSubTab(t.id)}
+                onClick={() => {
+                  setSubTab(t.id);
+                  if (t.id === 'logs' && !analysis && !pasteMode) {
+                    void loadLogs(true);
+                  }
+                }}
                 className={`px-3.5 py-1.5 rounded-full text-[12.5px] font-medium flex items-center gap-1.5 transition-all cursor-pointer ${
                   active
                     ? 'bg-white text-[#0D0D0D] shadow-[0_1px_2px_rgba(0,0,0,0.06)] font-semibold'
@@ -408,7 +435,7 @@ export const CrashDiagnosticsView: React.FC<CrashDiagnosticsViewProps> = ({
                 type="button"
                 onClick={() => {
                   setSubTab('logs');
-                  loadLogs();
+                  void loadLogs(true);
                 }}
                 className="btn-tactile h-8 px-3.5 rounded-full bg-[#E11D48] hover:bg-[#BE123C] text-white text-[12px] font-semibold cursor-pointer"
               >
@@ -557,7 +584,7 @@ export const CrashDiagnosticsView: React.FC<CrashDiagnosticsViewProps> = ({
                 <h2 className="text-[14px] font-bold text-[#0D0D0D]">自动发现的日志</h2>
                 <button
                   type="button"
-                  onClick={loadLogs}
+                  onClick={() => void loadLogs(false)}
                   disabled={scanningLogs}
                   className="p-1.5 rounded-full text-[#71717A] hover:text-[#0D0D0D] hover:bg-black/[0.05] cursor-pointer"
                 >
@@ -603,7 +630,7 @@ export const CrashDiagnosticsView: React.FC<CrashDiagnosticsViewProps> = ({
               <div className="p-2.5 max-h-[380px] overflow-y-auto space-y-1.5">
                 {discoveredLogs.length === 0 ? (
                   <div className="py-8 px-3 text-center text-[12.5px] text-[#71717A] leading-relaxed">
-                    未在游戏目录或系统路径中扫描到崩溃日志（支持 BepInEx、Unity Player.log、UE4SS、SFSE/SKSE）。
+                    未在游戏目录、AppData 或系统崩溃事件中扫描到日志（支持 SMAPI、BepInEx、Unity、Unreal、SKSE/F4SE/SFSE、2077 及 Windows 崩溃事件）。
                   </div>
                 ) : (
                   discoveredLogs.map((log) => {

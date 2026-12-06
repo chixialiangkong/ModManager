@@ -335,3 +335,26 @@ test('resolveMissingDependencies upgrades outdated prerequisite to the highest r
   );
   assert.equal(remainingIssues.length, 0);
 });
+
+test('crash log analyzer decodes UTF-16LE logs, identifies SMAPI / Console handle errors, and isolates sample logs', async () => {
+  const f = fixture('universal', 'Mods');
+  const utf16Path = path.join(f.dir, 'Windows_EventLog_Crash.txt');
+  const rawContent = [
+    'Faulting application name: StardewModdingAPI.exe, version: 4.5.2.0',
+    'Exception code: 0xe0434352',
+    'Exception Info: System.IO.IOException: 句柄无效。',
+    '   at System.ConsolePal.set_Title(String value)',
+  ].join('\r\n');
+  const bom = Buffer.from([0xff, 0xfe]);
+  fs.writeFileSync(utf16Path, Buffer.concat([bom, Buffer.from(rawContent, 'utf16le')]));
+
+  const analyzed = f.manager.analyzeCrashLogFile(f.game.id, utf16Path);
+  assert.equal(analyzed.logFormat, 'winevent');
+  assert.ok(analyzed.findings.some((x) => x.id === 'console-handle-invalid'));
+  assert.ok(analyzed.findings.some((x) => x.id === 'dotnet-clr-unhandled'));
+
+  // Sample crash log must NOT pollute the real game install directory
+  const sample = f.manager.generateSampleCrashLog(f.game.id);
+  assert.ok(sample.findings.length > 0);
+  assert.equal(fs.existsSync(path.join(f.gamePath, 'BepInEx', 'LogOutput.log')), false);
+});

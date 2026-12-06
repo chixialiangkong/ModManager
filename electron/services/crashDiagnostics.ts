@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import type {
   CrashLogAnalysis,
   CrashSignatureMatch,
@@ -207,6 +208,71 @@ const CRASH_RULES: CrashRule[] = [
     title: 'BepInEx 插件链加载警告 / 跳过加载',
     cause: 'BepInEx 在启动阶段跳过了部分插件（可能存在重复安装同一插件、缺少前置或插件初始化抛出异常）。',
     solution: '检查是否有重复版本的同类 Mod，并查看下方提取的错误行与疑似 Mod 列表。',
+  },
+  {
+    id: 'console-handle-invalid',
+    severity: 'critical',
+    patterns: [
+      /System\.ConsolePal\.set_Title/i,
+      /System\.Console\.set_Title/i,
+      /System\.IO\.IOException.*(句柄无效|The handle is invalid)/i,
+    ],
+    title: '控制台加载器缺少独立控制台窗口句柄 (0x80070006)',
+    cause:
+      'SMAPI 等带控制台窗口的加载器在无控制台句柄模式下启动，设置标题或输出界面时触发系统句柄无效异常而闪退。',
+    solution:
+      '请升级并使用最新版 Star_Modmanager 启动游戏（已修复为分配真实交互式控制台窗口），或直接双击游戏目录中的加载器 .exe。',
+  },
+  {
+    id: 'smapi-mod-skipped',
+    severity: 'warning',
+    patterns: [
+      /These mods could not be added to your game/i,
+      /because it requires mods which aren't installed/i,
+      /because it's no longer compatible/i,
+      /\[ERROR\s+SMAPI\]/i,
+      /\[ALERT\s+SMAPI\]/i,
+    ],
+    title: 'SMAPI 跳过加载部分星露谷模组或缺少前置',
+    cause: 'SMAPI 日志记录了不兼容当前游戏/SMAPI 版本、缺少必需前置模组或 manifest.json 损坏的模组。',
+    solution:
+      '查看下方提取的 SMAPI 报错行，前往「在线模组库」补齐缺失前置或将对应 Mod 更新至兼容版本。',
+  },
+  {
+    id: 'monogame-graphics-device',
+    severity: 'critical',
+    patterns: [
+      /Failed to create graphics device/i,
+      /MonoGame\.OpenGL\.GL\.LoadExtensions/i,
+      /NoSuitableGraphicsDeviceException/i,
+    ],
+    title: '显卡 OpenGL / 图形设备初始化失败 (MonoGame)',
+    cause:
+      '游戏引擎在创建图形设备时失败（常见于远程桌面/无显示输出会话、核显/独显切换异常、OpenGL 驱动损坏或窗口缩放冲突）。',
+    solution:
+      '确保在本地桌面环境启动游戏，更新显卡驱动，或在显卡控制面板为该游戏指定独立显卡并关闭第三方画面叠加层。',
+  },
+  {
+    id: 'dotnet-clr-unhandled',
+    severity: 'critical',
+    patterns: [
+      /Exception code:\s*0xe0434352/i,
+      /Description:\s*The process was terminated due to an unhandled exception/i,
+      /You must install or update \.NET/i,
+    ],
+    title: '.NET 运行时未捕获托管异常 (0xE0434352)',
+    cause:
+      '托管加载器或 C# 模组（SMAPI / BepInEx / Unity / tModLoader）在执行阶段抛出未处理异常导致进程直接终止。',
+    solution:
+      '优先查看下方异常类型（Exception Info）与堆栈顶部的模组/程序集名称；若涉及缺失 .NET 运行库，请安装对应版本的 .NET Desktop Runtime。',
+  },
+  {
+    id: 'windows-app-crash-event',
+    severity: 'warning',
+    patterns: [/Faulting application name:/i, /错误应用程序名称:/i],
+    title: 'Windows 系统事件捕获到游戏进程崩溃记录',
+    cause: '游戏在写出自身日志文件之前就发生了底层崩溃，Windows 应用程序事件日志记录了出错模块与异常代码。',
+    solution: '结合下方 Faulting module name（出错模块）与 Exception code（异常码）排查对应 DLL 或使用「50/50 二分法」定位问题 Mod。',
   },
 ];
 
@@ -581,19 +647,180 @@ export function runLaunchPreflight(
 
 // ==================== 2. Automatic Crash Log Discovery & Deep Analyzer ====================
 
+function decodeLogBuffer(buf: Buffer): string {
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.subarray(2).toString('utf16le');
+  }
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.subarray(3).toString('utf-8');
+  }
+  // Heuristic UTF-16LE detection (common for Windows crash dumps / UE XML without BOM)
+  const sampleLen = Math.min(buf.length, 512);
+  let zeroOdd = 0;
+  for (let i = 1; i < sampleLen; i += 2) {
+    if (buf[i] === 0) zeroOdd++;
+  }
+  if (sampleLen >= 32 && zeroOdd > sampleLen * 0.25) {
+    return buf.toString('utf16le');
+  }
+  return buf.toString('utf-8');
+}
+
+export function readCrashLogSmart(filePath: string): { content: string; sizeBytes: number } {
+  const stat = fs.statSync(filePath);
+  const sizeBytes = stat.size;
+  if (sizeBytes <= 512 * 1024) {
+    return { content: decodeLogBuffer(fs.readFileSync(filePath)), sizeBytes };
+  }
+  // Stream only head (64 KB) + tail (256 KB) for huge log files so analysis never OOMs or hangs
+  const headSize = 64 * 1024;
+  const tailSize = 256 * 1024;
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const headBuf = Buffer.alloc(headSize);
+    const tailBuf = Buffer.alloc(tailSize);
+    const headRead = fs.readSync(fd, headBuf, 0, headSize, 0);
+    const tailOffset = Math.max(headRead, sizeBytes - tailSize);
+    const tailRead = fs.readSync(fd, tailBuf, 0, tailSize, tailOffset);
+    const headStr = decodeLogBuffer(headBuf.subarray(0, headRead));
+    const tailStr = decodeLogBuffer(tailBuf.subarray(0, tailRead));
+    return {
+      content: `${headStr}\n... [省略中间日志 ${Math.round((sizeBytes - headRead - tailRead) / 1024)} KB] ...\n${tailStr}`,
+      sizeBytes,
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function detectLogFormat(fileName: string, content: string): CrashLogAnalysis['logFormat'] {
   const lower = fileName.toLowerCase();
+  if (lower.includes('eventlog') || /faulting application name:|providername\s*:\s*(\.net runtime|application error)/i.test(content)) {
+    return 'winevent';
+  }
+  if (lower.includes('smapi') || lower.startsWith('nullplayer') || /\[\d{2}:\d{2}:\d{2}\s+(info|trace|warn|error|alert)\s+smapi\]|stardewvalley\.program/i.test(content)) {
+    return 'smapi';
+  }
   if (lower.includes('logoutput') || /\[info\s*:\s*bepinex\]/i.test(content)) return 'bepinex';
-  if (lower.includes('ue4ss') || /lowlevelfatalerror|crashcontext|unreal engine/i.test(content)) {
+  if (lower.includes('ue4ss') || lower.includes('crashcontext') || /lowlevelfatalerror|crashcontext|unreal engine/i.test(content)) {
     return 'unreal';
   }
   if (lower.includes('reframework') || /reframework/i.test(content)) return 'reframework';
-  if (/crash logger|buffout|skyrimse|starfield\.exe|skse|sfse/i.test(content)) return 'bethesda';
+  if (/crash logger|buffout|skyrimse|starfield\.exe|skse|sfse|f4se/i.test(content)) return 'bethesda';
   if (lower.includes('player.log') || /unityplayer\.dll|mono path/i.test(content)) return 'unity';
   return 'generic';
 }
 
-export function discoverCrashLogsForGame(game: GameConfig): DiscoveredCrashLog[] {
+function collectWindowsCrashEventLog(game: GameConfig, userDataDir?: string): DiscoveredCrashLog | null {
+  if (process.platform !== 'win32' || !userDataDir) return null;
+  const targets = new Set<string>();
+  if (game.executablePath) {
+    const base = path.basename(game.executablePath).toLowerCase();
+    if (base.endsWith('.exe')) targets.add(base);
+  }
+  const gameSig = `${game.steamAppId || ''} ${game.nexusDomain || ''} ${game.name}`.toLowerCase();
+  if (/413150|stardew/.test(gameSig)) {
+    targets.add('stardewmoddingapi.exe');
+    targets.add('stardew valley.exe');
+  }
+  if (/489830|skyrim/.test(gameSig)) {
+    targets.add('skse64_loader.exe');
+    targets.add('skyrimse.exe');
+  }
+  if (/377160|fallout\s*4|fallout4/.test(gameSig)) {
+    targets.add('f4se_loader.exe');
+    targets.add('fallout4.exe');
+  }
+  if (/1716740|starfield/.test(gameSig)) {
+    targets.add('sfse_loader.exe');
+    targets.add('starfield.exe');
+  }
+  if (/1091500|cyberpunk/.test(gameSig)) targets.add('cyberpunk2077.exe');
+  if (/1245620|elden/.test(gameSig)) {
+    targets.add('eldenring.exe');
+    targets.add('modengine2_launcher.exe');
+  }
+  if (/1086940|baldur|bg3/.test(gameSig)) {
+    targets.add('bg3.exe');
+    targets.add('bg3_dx11.exe');
+  }
+  if (game.installPath && fs.existsSync(game.installPath)) {
+    for (const loader of [
+      'StardewModdingAPI.exe',
+      'skse64_loader.exe',
+      'f4se_loader.exe',
+      'sfse_loader.exe',
+      'nvse_loader.exe',
+      'modengine2_launcher.exe',
+    ]) {
+      if (fs.existsSync(path.join(game.installPath, loader))) {
+        targets.add(loader.toLowerCase());
+      }
+    }
+  }
+  if (targets.size === 0) return null;
+
+  try {
+    const ps = `
+$ErrorActionPreference = 'SilentlyContinue'
+$since = (Get-Date).AddDays(-7)
+$events = Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error','.NET Runtime'; StartTime=$since} -MaxEvents 40
+$out = foreach ($e in $events) {
+  [PSCustomObject]@{
+    Time = $e.TimeCreated.ToString('o')
+    Provider = $e.ProviderName
+    Message = [string]$e.Message
+  }
+}
+$out | ConvertTo-Json -Compress
+`;
+    const raw = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps],
+      { timeout: 4500, encoding: 'utf-8', windowsHide: true, maxBuffer: 2 * 1024 * 1024 }
+    ).trim();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const list: Array<{ Time?: string; Provider?: string; Message?: string }> = Array.isArray(parsed)
+      ? parsed
+      : [parsed];
+
+    const matched = list.filter((ev) => {
+      const msg = (ev?.Message || '').toLowerCase();
+      if (!msg) return false;
+      for (const exe of targets) {
+        if (msg.includes(exe)) return true;
+      }
+      return false;
+    });
+    if (matched.length === 0) return null;
+
+    const eventDir = path.join(userDataDir, 'crash-events', game.id);
+    fs.mkdirSync(eventDir, { recursive: true });
+    const outFile = path.join(eventDir, 'Windows_EventLog_Crash.txt');
+    const text = matched
+      .slice(0, 8)
+      .map(
+        (ev) =>
+          `=== [${ev.Time || ''}] ProviderName: ${ev.Provider || 'Application'} ===\n${(ev.Message || '').trim()}`
+      )
+      .join('\n\n');
+    fs.writeFileSync(outFile, text, 'utf-8');
+    const latestIso = matched[0]?.Time || new Date().toISOString();
+    return {
+      filePath: outFile,
+      fileName: 'Windows_EventLog_Crash.txt',
+      relativeLocation: 'Windows 应用程序事件日志 (近7天)',
+      sizeBytes: Buffer.byteLength(text, 'utf-8'),
+      modifiedAt: latestIso,
+      logFormat: 'winevent',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function discoverCrashLogsForGame(game: GameConfig, userDataDir?: string): DiscoveredCrashLog[] {
   const found: DiscoveredCrashLog[] = [];
   const seen = new Set<string>();
 
@@ -603,21 +830,26 @@ export function discoverCrashLogsForGame(game: GameConfig): DiscoveredCrashLog[]
     try {
       if (!fs.existsSync(absPath)) return;
       const stat = fs.statSync(absPath);
-      if (!stat.isFile() || stat.size === 0 || stat.size > 15 * 1024 * 1024) return;
+      if (!stat.isFile() || stat.size === 0 || stat.size > 200 * 1024 * 1024) return;
       seen.add(norm);
-      const sample = fs.readFileSync(absPath, 'utf-8').slice(0, 2000);
+      const { content } = readCrashLogSmart(absPath);
       found.push({
         filePath: absPath,
         fileName: path.basename(absPath),
         relativeLocation,
         sizeBytes: stat.size,
         modifiedAt: stat.mtime.toISOString(),
-        logFormat: detectLogFormat(path.basename(absPath), sample),
+        logFormat: detectLogFormat(path.basename(absPath), content.slice(0, 3000)),
       });
     } catch {
       // skip unreadable
     }
   };
+
+  const logFilePattern =
+    /(logoutput|crash|error|player|ue4ss|doorstop|reframework|smapi|nullplayer|skse|f4se|sfse|nvse|buffout|red4ext|redscript|cyber_engine_tweaks|melon|latest|client|output_log|crashcontext|lovely).*\.(log|txt|xml|runtime-xml|rpt|crash)$/i;
+  const interestingDirPattern =
+    /^(bepinex|saved|crashes|crash|logs|log|errorlogs|skse|sfse|f4se|nvse|crashreports|reframework|melonloader|bin|x64|plugins|cyber_engine_tweaks|red4ext|r6|data|netscriptframework|tmodloader|lovely|modengine2|reportqueue|mods)$/i;
 
   const scanDirLogs = (dir: string, labelPrefix: string, maxDepth = 3, depth = 0) => {
     if (!dir || !fs.existsSync(dir)) return;
@@ -625,15 +857,19 @@ export function discoverCrashLogsForGame(game: GameConfig): DiscoveredCrashLog[]
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         const full = path.join(dir, entry.name);
         if (entry.isFile()) {
-          if (
-            /(logoutput|crash|error|player|ue4ss|doorstop|reframework|smapi).*\.(log|txt|xml)$/i.test(
-              entry.name
-            )
-          ) {
+          if (logFilePattern.test(entry.name)) {
             tryAddFile(full, labelPrefix);
           }
         } else if (entry.isDirectory() && depth < maxDepth) {
-          if (/^(bepinex|saved|crashes|logs|skse|sfse|f4se|crashreports|reframework)$/i.test(entry.name)) {
+          // Inside Crashes/CrashReports/ErrorLogs/ReportQueue, also descend into timestamped crash subfolders!
+          const parentName = path.basename(dir).toLowerCase();
+          const insideCrashBucket =
+            parentName === 'crashes' ||
+            parentName === 'crashreports' ||
+            parentName === 'errorlogs' ||
+            parentName === 'reportqueue' ||
+            parentName === 'crash';
+          if (interestingDirPattern.test(entry.name) || insideCrashBucket) {
             scanDirLogs(full, `${labelPrefix}/${entry.name}`, maxDepth, depth + 1);
           }
         }
@@ -643,30 +879,66 @@ export function discoverCrashLogsForGame(game: GameConfig): DiscoveredCrashLog[]
     }
   };
 
+  // 1. Windows Application Event Log (captures instant startup crashes before game writes its own log!)
+  const winEvent = collectWindowsCrashEventLog(game, userDataDir);
+  if (winEvent) {
+    seen.add(path.resolve(winEvent.filePath).toLowerCase());
+    found.push(winEvent);
+  }
+
+  // 2. Game install directory
   if (game.installPath && fs.existsSync(game.installPath)) {
     tryAddFile(path.join(game.installPath, 'BepInEx', 'LogOutput.log'), '游戏目录/BepInEx');
     tryAddFile(path.join(game.installPath, 'BepInEx', 'ErrorLog.txt'), '游戏目录/BepInEx');
+    tryAddFile(path.join(game.installPath, 'MelonLoader', 'Latest.log'), '游戏目录/MelonLoader');
     tryAddFile(path.join(game.installPath, 'UE4SS.log'), '游戏目录');
     tryAddFile(path.join(game.installPath, 'reframework_log.txt'), '游戏目录');
     tryAddFile(path.join(game.installPath, 'Player.log'), '游戏目录');
-    scanDirLogs(game.installPath, '游戏目录', 3);
+    tryAddFile(
+      path.join(game.installPath, 'bin', 'x64', 'plugins', 'cyber_engine_tweaks', 'cyber_engine_tweaks.log'),
+      '游戏目录/CET'
+    );
+    tryAddFile(path.join(game.installPath, 'red4ext', 'logs', 'red4ext.log'), '游戏目录/red4ext');
+    tryAddFile(path.join(game.installPath, 'r6', 'logs', 'redscript_r6.log'), '游戏目录/r6');
+    scanDirLogs(game.installPath, '游戏目录', 4);
   }
 
-  // Standard Windows Documents/My Games/<GameName> & AppData/LocalLow Unity logs
+  // 3. Build robust matching tokens (handles spaces like "Stardew Valley" -> "stardewvalley", Unreal project prefixes, etc.)
   const home = os.homedir();
-  const gameNameTokens = game.name
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((t) => t.length >= 4);
+  const gameSig = `${game.steamAppId || ''} ${game.nexusDomain || ''} ${game.name}`.toLowerCase();
+  const tokenSet = new Set<string>(
+    game.name
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 4)
+  );
+  const compactName = game.name.toLowerCase().replace(/[^a-z0-9]+/g, '');
+  if (compactName.length >= 4) tokenSet.add(compactName);
+  if (game.nexusDomain && game.nexusDomain.length >= 4) tokenSet.add(game.nexusDomain.toLowerCase());
+  const firstModSeg = (game.modSubdir || '').replace(/\\/g, '/').split('/')[0]?.toLowerCase() || '';
+  if (game.engine === 'unreal' && firstModSeg && firstModSeg !== 'content' && firstModSeg.length >= 2) {
+    tokenSet.add(firstModSeg);
+  }
+  const gameNameTokens = Array.from(tokenSet);
+  const matchesGameFolder = (folderName: string) => {
+    const compact = folderName.toLowerCase().replace(/[^a-z0-9]+/g, '');
+    return gameNameTokens.some((tok) => compact.includes(tok) || (tok.length >= 5 && tok.includes(compact) && compact.length >= 4));
+  };
 
-  const myGamesRoot = path.join(home, 'Documents', 'My Games');
-  if (fs.existsSync(myGamesRoot) && gameNameTokens.length > 0) {
+  // 4. %APPDATA% (Roaming): Stardew Valley SMAPI-latest.txt / NullPlayer_*.txt, Balatro Lovely, etc.
+  const appDataRoaming = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  if (/413150|stardew/.test(gameSig)) {
+    scanDirLogs(path.join(appDataRoaming, 'StardewValley', 'ErrorLogs'), 'AppData/StardewValley/ErrorLogs', 2);
+  }
+  if (/2379780|balatro/.test(gameSig)) {
+    scanDirLogs(path.join(appDataRoaming, 'Balatro', 'Mods', 'lovely', 'log'), 'AppData/Balatro/lovely', 2);
+  }
+  if (fs.existsSync(appDataRoaming) && gameNameTokens.length > 0) {
     try {
-      for (const entry of fs.readdirSync(myGamesRoot, { withFileTypes: true })) {
+      for (const entry of fs.readdirSync(appDataRoaming, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
-        const lower = entry.name.toLowerCase();
-        if (gameNameTokens.some((tok) => lower.includes(tok))) {
-          scanDirLogs(path.join(myGamesRoot, entry.name), `My Games/${entry.name}`, 2);
+        if (matchesGameFolder(entry.name)) {
+          scanDirLogs(path.join(appDataRoaming, entry.name), `AppData/${entry.name}`, 3);
         }
       }
     } catch {
@@ -674,6 +946,43 @@ export function discoverCrashLogsForGame(game: GameConfig): DiscoveredCrashLog[]
     }
   }
 
+  // 5. %LOCALAPPDATA% (Local): Unreal Saved/Crashes & Logs, Cyberpunk REDEngine, BG3 Larian Studios, etc.
+  const appDataLocal = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  if (/1091500|cyberpunk/.test(gameSig)) {
+    scanDirLogs(path.join(appDataLocal, 'REDEngine', 'ReportQueue'), 'LocalAppData/REDEngine/ReportQueue', 2);
+  }
+  if (/1086940|baldur|bg3/.test(gameSig)) {
+    scanDirLogs(path.join(appDataLocal, 'Larian Studios', "Baldur's Gate 3"), "LocalAppData/Baldur's Gate 3", 3);
+  }
+  if (fs.existsSync(appDataLocal) && gameNameTokens.length > 0) {
+    try {
+      for (const entry of fs.readdirSync(appDataLocal, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        if (matchesGameFolder(entry.name)) {
+          scanDirLogs(path.join(appDataLocal, entry.name), `LocalAppData/${entry.name}`, 4);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // 6. Documents/My Games/<GameName> (SKSE, F4SE, SFSE, tModLoader...)
+  const myGamesRoot = path.join(home, 'Documents', 'My Games');
+  if (fs.existsSync(myGamesRoot) && gameNameTokens.length > 0) {
+    try {
+      for (const entry of fs.readdirSync(myGamesRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        if (matchesGameFolder(entry.name)) {
+          scanDirLogs(path.join(myGamesRoot, entry.name), `My Games/${entry.name}`, 3);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // 7. AppData/LocalLow (Unity Player.log / Player-prev.log / Crashes)
   const localLow = path.join(home, 'AppData', 'LocalLow');
   if (fs.existsSync(localLow) && gameNameTokens.length > 0) {
     try {
@@ -683,8 +992,7 @@ export function discoverCrashLogsForGame(game: GameConfig): DiscoveredCrashLog[]
         try {
           for (const prod of fs.readdirSync(vendorDir, { withFileTypes: true })) {
             if (!prod.isDirectory()) continue;
-            const lower = prod.name.toLowerCase();
-            if (gameNameTokens.some((tok) => lower.includes(tok))) {
+            if (matchesGameFolder(prod.name)) {
               tryAddFile(
                 path.join(vendorDir, prod.name, 'Player.log'),
                 `LocalLow/${vendor.name}/${prod.name}`
@@ -692,6 +1000,11 @@ export function discoverCrashLogsForGame(game: GameConfig): DiscoveredCrashLog[]
               tryAddFile(
                 path.join(vendorDir, prod.name, 'Player-prev.log'),
                 `LocalLow/${vendor.name}/${prod.name}`
+              );
+              scanDirLogs(
+                path.join(vendorDir, prod.name, 'Crashes'),
+                `LocalLow/${vendor.name}/${prod.name}/Crashes`,
+                2
               );
             }
           }
@@ -704,9 +1017,17 @@ export function discoverCrashLogsForGame(game: GameConfig): DiscoveredCrashLog[]
     }
   }
 
+  // 8. Isolated sample crash logs (never pollutes real game directories)
+  if (userDataDir) {
+    const sampleDir = path.join(userDataDir, 'sample-logs', game.id);
+    if (fs.existsSync(sampleDir)) {
+      scanDirLogs(sampleDir, '内置模拟日志', 1);
+    }
+  }
+
   return found
     .sort((a, b) => new Date(b.modifiedAt).getTime() - new Date(a.modifiedAt).getTime())
-    .slice(0, 20);
+    .slice(0, 25);
 }
 
 export function analyzeCrashLogContent(
@@ -751,7 +1072,7 @@ export function analyzeCrashLogContent(
 
   // 2. Extract high-signal error lines for quick preview
   const errorLineRegex =
-    /(\[error|\[fatal|exception:|access violation|fatal error|crash|unhandled|missingmethod|filenotfound|failed to load|could not load)/i;
+    /(\[error|\[fatal|\[alert|exception:|exception info:|innerexception:|faulting application|faulting module|exception code:|access violation|fatal error|failed to create graphics|crash|unhandled|missingmethod|filenotfound|failed to load|could not load|could not be added to your game|requires mods which aren't installed)/i;
   const errorLines: string[] = [];
   for (const line of lines) {
     if (errorLineRegex.test(line)) {
