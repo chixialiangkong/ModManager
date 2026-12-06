@@ -19,6 +19,8 @@ import {
   Wrench,
   FolderInput,
   Sparkles,
+  Check,
+  CheckSquare,
 } from 'lucide-react';
 import type {
   ConflictEntry,
@@ -48,6 +50,7 @@ interface InstalledModsViewProps {
   updatingModId: string | null;
   onToggleMod: (modId: string) => void;
   onRemoveMod: (modId: string) => void;
+  onRemoveModsBatch: (modIds: string[]) => Promise<void>;
   onMoveOrder: (modId: string, direction: 'up' | 'down') => void;
   onOpenModFolder: (modId: string) => void;
   onOpenExternal: (url: string) => void;
@@ -76,6 +79,7 @@ export const InstalledModsView: React.FC<InstalledModsViewProps> = ({
   updatingModId,
   onToggleMod,
   onRemoveMod,
+  onRemoveModsBatch,
   onMoveOrder,
   onOpenModFolder,
   onOpenExternal,
@@ -93,6 +97,47 @@ export const InstalledModsView: React.FC<InstalledModsViewProps> = ({
   const [selectedModId, setSelectedModId] = useState<string | null>(null);
   const [customSubdirInput, setCustomSubdirInput] = useState('');
   const [savingTargetDir, setSavingTargetDir] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [batchMode, setBatchMode] = useState(false);
+  const [batchSelectedIds, setBatchSelectedIds] = useState<Set<string>>(new Set());
+  const [batchDeleting, setBatchDeleting] = useState(false);
+
+  useEffect(() => {
+    setConfirmDeleteId(null);
+    setBatchMode(false);
+    setBatchSelectedIds(new Set());
+  }, [game.id]);
+
+  useEffect(() => {
+    if (!confirmDeleteId) return;
+    const t = setTimeout(() => setConfirmDeleteId(null), 3500);
+    return () => clearTimeout(t);
+  }, [confirmDeleteId]);
+
+  const toggleBatchSelect = (modId: string) => {
+    setBatchSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(modId)) next.delete(modId);
+      else next.add(modId);
+      return next;
+    });
+  };
+
+  const handleBatchDelete = async () => {
+    const ids = Array.from(batchSelectedIds);
+    if (ids.length === 0) return;
+    setBatchDeleting(true);
+    try {
+      await onRemoveModsBatch(ids);
+      if (selectedModId && batchSelectedIds.has(selectedModId)) {
+        setSelectedModId(null);
+      }
+      setBatchSelectedIds(new Set());
+      setBatchMode(false);
+    } finally {
+      setBatchDeleting(false);
+    }
+  };
 
   const activeProfile =
     game.profiles.find((p) => p.id === game.activeProfileId) ?? game.profiles[0];
@@ -369,6 +414,59 @@ export const InstalledModsView: React.FC<InstalledModsViewProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {batchMode && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const allSelected =
+                      filteredMods.length > 0 &&
+                      filteredMods.every((m) => batchSelectedIds.has(m.id));
+                    if (allSelected) {
+                      setBatchSelectedIds(new Set());
+                    } else {
+                      setBatchSelectedIds(new Set(filteredMods.map((m) => m.id)));
+                    }
+                  }}
+                  className="btn-tactile h-8 px-3 rounded-full bg-white hover:bg-[#F4F4F5] border border-[#E4E4E7] text-[12px] font-medium text-[#3F3F46] cursor-pointer"
+                >
+                  {filteredMods.length > 0 && filteredMods.every((m) => batchSelectedIds.has(m.id))
+                    ? '取消全选'
+                    : '全选当前'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleBatchDelete}
+                  disabled={batchSelectedIds.size === 0 || batchDeleting}
+                  className="btn-tactile h-8 px-3 rounded-full bg-[#E11D48] hover:bg-[#BE123C] text-white text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                >
+                  {batchDeleting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="w-3.5 h-3.5" />
+                  )}
+                  <span>一键卸载 ({batchSelectedIds.size})</span>
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setBatchMode((v) => !v);
+                setBatchSelectedIds(new Set());
+                setConfirmDeleteId(null);
+              }}
+              className={`btn-tactile h-8 px-3 rounded-full border text-[12px] font-medium flex items-center gap-1.5 cursor-pointer ${
+                batchMode
+                  ? 'bg-[#0D0D0D] border-[#0D0D0D] text-white'
+                  : 'bg-white hover:bg-[#F4F4F5] border-[#E4E4E7] text-[#3F3F46] hover:text-[#0D0D0D]'
+              }`}
+            >
+              <CheckSquare className="w-3.5 h-3.5" />
+              <span>{batchMode ? '退出批量' : '批量卸载'}</span>
+            </button>
+
             <button
               type="button"
               onClick={onCheckUpdates}
@@ -412,35 +510,49 @@ export const InstalledModsView: React.FC<InstalledModsViewProps> = ({
                 return (
                   <div
                     key={mod.id}
-                    onClick={() => setSelectedModId(mod.id)}
+                    onClick={() => (batchMode ? toggleBatchSelect(mod.id) : setSelectedModId(mod.id))}
                     className={`group rounded-2xl px-4 py-3 flex items-center gap-3.5 border transition-colors cursor-pointer ${
-                      isSelected
-                        ? 'bg-[#F7F7F8] border-[#0D0D0D]/30 shadow-[0_2px_10px_-4px_rgba(15,23,42,0.08)]'
-                        : enabled
-                          ? 'bg-white border-[#EAECEF] hover:bg-[#FAFAFB] hover:border-[#D4D7DD]'
-                          : 'bg-[#FAFAFB] border-[#F0F1F4] opacity-75 hover:opacity-100 hover:border-[#E4E4E7]'
+                      batchMode && batchSelectedIds.has(mod.id)
+                        ? 'bg-[#FFF1F2] border-[#FECDD3]'
+                        : isSelected
+                          ? 'bg-[#F7F7F8] border-[#0D0D0D]/30 shadow-[0_2px_10px_-4px_rgba(15,23,42,0.08)]'
+                          : enabled
+                            ? 'bg-white border-[#EAECEF] hover:bg-[#FAFAFB] hover:border-[#D4D7DD]'
+                            : 'bg-[#FAFAFB] border-[#F0F1F4] opacity-75 hover:opacity-100 hover:border-[#E4E4E7]'
                     }`}
                   >
-                    {/* Crisp Switch */}
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={enabled}
-                      aria-label={enabled ? `禁用 ${mod.name}` : `启用 ${mod.name}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleMod(mod.id);
-                      }}
-                      className={`relative w-10 h-[22px] rounded-full shrink-0 transition-colors cursor-pointer ${
-                        enabled ? 'bg-[#10B981]' : 'bg-[#D4D4D8]'
-                      }`}
-                    >
+                    {batchMode ? (
                       <span
-                        className={`block w-4 h-4 rounded-full bg-white shadow-xs transition-transform duration-150 ${
-                          enabled ? 'translate-x-[21px]' : 'translate-x-[3px]'
+                        className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
+                          batchSelectedIds.has(mod.id)
+                            ? 'bg-[#E11D48] border-[#E11D48] text-white'
+                            : 'bg-white border-[#D4D4D8]'
                         }`}
-                      />
-                    </button>
+                      >
+                        {batchSelectedIds.has(mod.id) && <Check className="w-3 h-3 stroke-[3]" />}
+                      </span>
+                    ) : (
+                      /* Crisp Switch */
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={enabled}
+                        aria-label={enabled ? `禁用 ${mod.name}` : `启用 ${mod.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleMod(mod.id);
+                        }}
+                        className={`relative w-10 h-[22px] rounded-full shrink-0 transition-colors cursor-pointer ${
+                          enabled ? 'bg-[#10B981]' : 'bg-[#D4D4D8]'
+                        }`}
+                      >
+                        <span
+                          className={`block w-4 h-4 rounded-full bg-white shadow-xs transition-transform duration-150 ${
+                            enabled ? 'translate-x-[21px]' : 'translate-x-[3px]'
+                          }`}
+                        />
+                      </button>
+                    )}
 
                     {/* Mod Icon */}
                     <div className="w-10 h-10 rounded-xl overflow-hidden shrink-0 bg-[#F4F4F5] border border-black/[0.06] flex items-center justify-center">
@@ -467,6 +579,16 @@ export const InstalledModsView: React.FC<InstalledModsViewProps> = ({
                             核心框架
                           </span>
                         )}
+                        {mod.autoRouteNote &&
+                          (mod.targetSubdirOverride === undefined ||
+                            mod.targetSubdirOverride === null) && (
+                            <span
+                              className="text-[10.5px] px-2 py-0.5 rounded-full bg-[#ECFDF5] text-[#047857] font-medium"
+                              title={mod.autoRouteNote}
+                            >
+                              {mod.autoRouteNote}
+                            </span>
+                          )}
                         {mod.targetSubdirOverride !== undefined &&
                           mod.targetSubdirOverride !== null && (
                             <span
@@ -517,48 +639,63 @@ export const InstalledModsView: React.FC<InstalledModsViewProps> = ({
                       </div>
                     </div>
 
-                    {/* Hover-only row action icons */}
+                    {/* Row actions: hover reorder/folder + ALWAYS-VISIBLE one-click uninstall */}
                     <div
-                      className="flex items-center gap-0.5 shrink-0 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto transition-opacity duration-150"
+                      className="flex items-center gap-1 shrink-0"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <button
-                        type="button"
-                        onClick={() => onMoveOrder(mod.id, 'up')}
-                        disabled={idx === 0}
-                        title="上移（降低覆盖优先级）"
-                        className="p-1.5 rounded-lg text-[#71717A] hover:text-[#0D0D0D] hover:bg-black/[0.06] disabled:opacity-25 cursor-pointer"
-                      >
-                        <ArrowUp className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onMoveOrder(mod.id, 'down')}
-                        disabled={idx === filteredMods.length - 1}
-                        title="下移（提高覆盖优先级）"
-                        className="p-1.5 rounded-lg text-[#71717A] hover:text-[#0D0D0D] hover:bg-black/[0.06] disabled:opacity-25 cursor-pointer"
-                      >
-                        <ArrowDown className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onOpenModFolder(mod.id)}
-                        title="打开 Mod 暂存目录"
-                        className="p-1.5 rounded-lg text-[#71717A] hover:text-[#0D0D0D] hover:bg-black/[0.06] cursor-pointer"
-                      >
-                        <FolderOpen className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (selectedModId === mod.id) setSelectedModId(null);
-                          onRemoveMod(mod.id);
-                        }}
-                        title="卸载该 Mod"
-                        className="p-1.5 rounded-lg text-[#71717A] hover:text-[#E11D48] hover:bg-[#FFF1F2] cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      <div className="flex items-center gap-0.5 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto transition-opacity duration-150">
+                        <button
+                          type="button"
+                          onClick={() => onMoveOrder(mod.id, 'up')}
+                          disabled={idx === 0}
+                          title="上移（降低覆盖优先级）"
+                          className="p-1.5 rounded-lg text-[#71717A] hover:text-[#0D0D0D] hover:bg-black/[0.06] disabled:opacity-25 cursor-pointer"
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onMoveOrder(mod.id, 'down')}
+                          disabled={idx === filteredMods.length - 1}
+                          title="下移（提高覆盖优先级）"
+                          className="p-1.5 rounded-lg text-[#71717A] hover:text-[#0D0D0D] hover:bg-black/[0.06] disabled:opacity-25 cursor-pointer"
+                        >
+                          <ArrowDown className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenModFolder(mod.id)}
+                          title="打开 Mod 暂存目录"
+                          className="p-1.5 rounded-lg text-[#71717A] hover:text-[#0D0D0D] hover:bg-black/[0.06] cursor-pointer"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      {!batchMode && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (confirmDeleteId === mod.id) {
+                              setConfirmDeleteId(null);
+                              if (selectedModId === mod.id) setSelectedModId(null);
+                              onRemoveMod(mod.id);
+                            } else {
+                              setConfirmDeleteId(mod.id);
+                            }
+                          }}
+                          title="一键彻底卸载（同时清理游戏目录中已部署的文件并恢复原版备份）"
+                          className={`btn-tactile h-7 px-2.5 rounded-full text-[11.5px] font-medium flex items-center gap-1 cursor-pointer border transition-colors ${
+                            confirmDeleteId === mod.id
+                              ? 'bg-[#E11D48] border-[#E11D48] text-white font-semibold'
+                              : 'bg-white border-[#EAECEF] text-[#71717A] hover:text-[#E11D48] hover:border-[#FECDD3] hover:bg-[#FFF1F2]'
+                          }`}
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>{confirmDeleteId === mod.id ? '确认卸载' : '卸载'}</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -768,18 +905,39 @@ export const InstalledModsView: React.FC<InstalledModsViewProps> = ({
               className="btn-tactile flex-1 h-9 rounded-full bg-[#F4F4F5] hover:bg-[#E4E4E7] text-[12.5px] font-semibold text-[#18181B] flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <FolderOpen className="w-3.5 h-3.5" />
-              <span>打开暂存目录</span>
+              <span>打开目录</span>
             </button>
             {selectedMod.sourceUrl && (
               <button
                 type="button"
                 onClick={() => onOpenExternal(selectedMod.sourceUrl!)}
-                className="btn-tactile h-9 px-3.5 rounded-full bg-white border border-[#E4E4E7] hover:bg-[#F4F4F5] text-[12.5px] font-medium text-[#18181B] flex items-center gap-1.5 cursor-pointer"
+                className="btn-tactile h-9 px-3 rounded-full bg-white border border-[#E4E4E7] hover:bg-[#F4F4F5] text-[12.5px] font-medium text-[#18181B] flex items-center gap-1 cursor-pointer"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 <span>主页</span>
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => {
+                if (confirmDeleteId === selectedMod.id) {
+                  const idToDel = selectedMod.id;
+                  setConfirmDeleteId(null);
+                  setSelectedModId(null);
+                  onRemoveMod(idToDel);
+                } else {
+                  setConfirmDeleteId(selectedMod.id);
+                }
+              }}
+              className={`btn-tactile h-9 px-3.5 rounded-full text-[12.5px] font-semibold flex items-center gap-1.5 cursor-pointer border transition-colors ${
+                confirmDeleteId === selectedMod.id
+                  ? 'bg-[#E11D48] border-[#E11D48] text-white'
+                  : 'bg-[#FFF1F2] border-[#FECDD3] text-[#E11D48] hover:bg-[#FFE4E6]'
+              }`}
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>{confirmDeleteId === selectedMod.id ? '点此确认卸载' : '彻底卸载'}</span>
+            </button>
           </div>
         </aside>
       )}

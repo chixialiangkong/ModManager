@@ -239,6 +239,18 @@ function registerIpcHandlers(): void {
     engine.reorderLoadOrder(gameId, orderedModIds)
   );
   ipcMain.handle('mod:remove', (_e, gameId, modId) => engine.removeMod(gameId, modId));
+  ipcMain.handle('mod:removeBatch', (_e, gameId, modIds) =>
+    engine.removeModsBatch(gameId, modIds)
+  );
+  ipcMain.handle('mod:resolvePending', (_e, pendingId, decision) =>
+    engine.resolvePendingModInstall(pendingId, decision)
+  );
+  ipcMain.handle('mod:launchPendingInstaller', (_e, pendingId) =>
+    engine.launchPendingInstaller(pendingId)
+  );
+  ipcMain.handle('mod:cancelPending', (_e, pendingId) =>
+    engine.cancelPendingModInstall(pendingId)
+  );
 
   // Deploy & Purge
   ipcMain.handle('deploy:run', (_e, gameId) => engine.deployGame(gameId));
@@ -341,7 +353,7 @@ function registerIpcHandlers(): void {
         title: options?.title || '选择 Mod 压缩包或文件',
         defaultPath: options?.initialPath || undefined,
         filters: options?.filters ?? [
-          { name: 'Mod 压缩包与文件', extensions: ['zip', 'pak', 'dll', 'esp', 'esm'] },
+          { name: 'Mod 压缩包与文件', extensions: ['zip', '7z', 'rar', 'pak', 'dll', 'esp', 'esm'] },
           { name: '所有文件', extensions: ['*'] },
         ],
         properties: props,
@@ -436,6 +448,11 @@ if (!gotLock) {
       onCfTestProgress: (progress) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('event:cfProgress', progress);
+        }
+      },
+      onInstallPrompt: (prompt) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('event:installPrompt', prompt);
         }
       },
     });

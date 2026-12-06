@@ -308,6 +308,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           <div>
             <label className="block text-[12px] font-semibold text-[#52525B] mb-1.5">
+              安装完成后自动删除下载缓存压缩包
+            </label>
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateSettings({
+                  autoDeleteDownloadedArchive:
+                    settings.autoDeleteDownloadedArchive === false ? true : false,
+                })
+              }
+              className="w-full h-10 px-4 rounded-full bg-white border border-[#E4E4E7] flex items-center justify-between text-[13px] text-[#18181B] cursor-pointer"
+            >
+              <span>自动清理在线下载的 .zip / .7z / .rar 临时包（绝不删本地拖入的原文件）</span>
+              <span
+                className={`w-9 h-5 rounded-full transition-colors flex items-center px-0.5 shrink-0 ${
+                  settings.autoDeleteDownloadedArchive !== false ? 'bg-[#10B981]' : 'bg-[#D4D4D8]'
+                }`}
+              >
+                <span
+                  className={`w-4 h-4 rounded-full bg-white shadow-xs transition-transform ${
+                    settings.autoDeleteDownloadedArchive !== false ? 'translate-x-4' : 'translate-x-0'
+                  }`}
+                />
+              </span>
+            </button>
+          </div>
+
+          <div>
+            <label className="block text-[12px] font-semibold text-[#52525B] mb-1.5">
               Mod 暂存仓库目录（Staging Root）
             </label>
             <div className="flex items-center gap-2">

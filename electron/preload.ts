@@ -22,6 +22,7 @@ import type {
   ModUpdateInfo,
   NxmIncomingEvent,
   OnlineModItem,
+  PendingModInstallPrompt,
   PosterSearchResult,
   PreflightReport,
   ProcessCrashAlert,
@@ -95,7 +96,7 @@ export interface StarAPI {
     gameId: string
   ) => Promise<{ enabledCount: number; installedCount: number; failed: string[] }>;
   checkUpdatesForGame: (gameId: string) => Promise<ModUpdateInfo[]>;
-  updateInstalledMod: (gameId: string, update: ModUpdateInfo) => Promise<InstalledMod>;
+  updateInstalledMod: (gameId: string, update: ModUpdateInfo) => Promise<InstalledMod | null>;
   setModTargetSubdir: (
     gameId: string,
     modId: string,
@@ -103,7 +104,7 @@ export interface StarAPI {
   ) => Promise<InstalledMod>;
 
   // Local & Online Mod operations
-  installLocalMod: (gameId: string, sourcePath: string) => Promise<InstalledMod>;
+  installLocalMod: (gameId: string, sourcePath: string) => Promise<InstalledMod | null>;
   installOnlineMod: (
     gameId: string,
     item: OnlineModItem,
@@ -114,13 +115,32 @@ export interface StarAPI {
       forceTargetSubdir?: string;
       isFramework?: boolean;
     }
+  ) => Promise<InstalledMod | null>;
+  installDirectUrl: (
+    gameId: string,
+    url: string,
+    customName?: string
+  ) => Promise<InstalledMod | null>;
+  installFromNxmUrl: (rawUrl: string, preferredGameId?: string) => Promise<InstalledMod | null>;
+  resolvePendingModInstall: (
+    pendingId: string,
+    decision: { mode: 'apply-options' | 'force-direct'; selectedOptionIds?: string[] }
   ) => Promise<InstalledMod>;
-  installDirectUrl: (gameId: string, url: string, customName?: string) => Promise<InstalledMod>;
-  installFromNxmUrl: (rawUrl: string, preferredGameId?: string) => Promise<InstalledMod>;
+  launchPendingInstaller: (
+    pendingId: string
+  ) => Promise<{ launched: boolean; installerPath: string }>;
+  cancelPendingModInstall: (pendingId: string) => Promise<void>;
   toggleMod: (gameId: string, modId: string, enabled?: boolean) => Promise<void>;
   setAllModsEnabled: (gameId: string, enabled: boolean) => Promise<void>;
   reorderLoadOrder: (gameId: string, orderedModIds: string[]) => Promise<void>;
-  removeMod: (gameId: string, modId: string) => Promise<void>;
+  removeMod: (
+    gameId: string,
+    modId: string
+  ) => Promise<{ removedNames: string[]; syncedGameDir: boolean }>;
+  removeModsBatch: (
+    gameId: string,
+    modIds: string[]
+  ) => Promise<{ removedNames: string[]; syncedGameDir: boolean }>;
 
   // Deploy & Purge
   deployGame: (gameId: string) => Promise<DeployResult>;
@@ -165,7 +185,7 @@ export interface StarAPI {
   }>;
   testDownloadEngine: () => Promise<DownloadEngineTestResult>;
   cancelDownloadTask: (taskId: string) => Promise<boolean>;
-  retryDownloadTask: (taskId: string) => Promise<InstalledMod>;
+  retryDownloadTask: (taskId: string) => Promise<InstalledMod | null>;
 
   // Settings & Protocol
   updateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>;
@@ -210,6 +230,7 @@ export interface StarAPI {
   onNxmIncoming: (cb: (event: NxmIncomingEvent) => void) => () => void;
   onProcessCrash: (cb: (alert: ProcessCrashAlert) => void) => () => void;
   onCfTestProgress: (cb: (progress: CloudflareTestProgress) => void) => () => void;
+  onInstallPrompt: (cb: (prompt: PendingModInstallPrompt) => void) => () => void;
 }
 
 const api: StarAPI = {
@@ -253,6 +274,12 @@ const api: StarAPI = {
   reorderLoadOrder: (gameId, orderedModIds) =>
     ipcRenderer.invoke('mod:reorder', gameId, orderedModIds),
   removeMod: (gameId, modId) => ipcRenderer.invoke('mod:remove', gameId, modId),
+  removeModsBatch: (gameId, modIds) => ipcRenderer.invoke('mod:removeBatch', gameId, modIds),
+  resolvePendingModInstall: (pendingId, decision) =>
+    ipcRenderer.invoke('mod:resolvePending', pendingId, decision),
+  launchPendingInstaller: (pendingId) =>
+    ipcRenderer.invoke('mod:launchPendingInstaller', pendingId),
+  cancelPendingModInstall: (pendingId) => ipcRenderer.invoke('mod:cancelPending', pendingId),
 
   deployGame: (gameId) => ipcRenderer.invoke('deploy:run', gameId),
   purgeGame: (gameId) => ipcRenderer.invoke('deploy:purge', gameId),
@@ -333,6 +360,11 @@ const api: StarAPI = {
       cb(progress);
     ipcRenderer.on('event:cfProgress', handler);
     return () => ipcRenderer.removeListener('event:cfProgress', handler);
+  },
+  onInstallPrompt: (cb) => {
+    const handler = (_: Electron.IpcRendererEvent, prompt: PendingModInstallPrompt) => cb(prompt);
+    ipcRenderer.on('event:installPrompt', handler);
+    return () => ipcRenderer.removeListener('event:installPrompt', handler);
   },
 };
 

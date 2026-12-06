@@ -85,6 +85,8 @@ export interface InstalledMod {
   targetSubdirOverride?: string | null;
   /** Auto-detected base subdir that `files` currently live under (used when relocating targetSubdirOverride) */
   autoBaseSubdir?: string;
+  /** Human-readable note explaining how smart auto-routing placed this mod */
+  autoRouteNote?: string;
   /** Total byte size of staged mod files */
   sizeBytes: number;
   installedAt: string;
@@ -214,6 +216,7 @@ export interface AppSettings {
   downloadMultiThreadEnabled?: boolean;
   downloadThreads?: number;
   downloadCdnRaceEnabled?: boolean;
+  autoDeleteDownloadedArchive?: boolean;
 }
 
 export interface DownloadMirror {
@@ -468,6 +471,49 @@ export interface FsBrowseResult {
   entries: FsBrowseEntry[];
   detectedExes: string[];
   quickAccess: FsQuickAccessItem[];
+}
+
+export interface FomodFileMapping {
+  source: string;
+  destination: string;
+  isFolder: boolean;
+}
+
+export interface InstallOptionItem {
+  id: string;
+  name: string;
+  description?: string;
+  sampleFiles: string[];
+  fileCount: number;
+  defaultSelected: boolean;
+  fomodFiles?: FomodFileMapping[];
+  variantDir?: string;
+}
+
+export interface InstallOptionGroup {
+  id: string;
+  name: string;
+  selectType: 'single' | 'multi' | 'optional-single';
+  options: InstallOptionItem[];
+}
+
+export interface PendingModInstallPrompt {
+  pendingId: string;
+  gameId: string;
+  modName: string;
+  version: string;
+  kind: 'installer' | 'fomod' | 'variants';
+  summary: string;
+  extractedDir: string;
+  installerPath?: string;
+  installerName?: string;
+  groups?: InstallOptionGroup[];
+}
+
+export interface ModInstallOutcome {
+  status: 'installed' | 'needs-action';
+  mod?: InstalledMod;
+  prompt?: PendingModInstallPrompt;
 }
 
 export const ENGINE_PRESETS: Record<

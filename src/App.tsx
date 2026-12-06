@@ -9,6 +9,7 @@ import type {
   GameConfig,
   ModUpdateInfo,
   OnlineModItem,
+  PendingModInstallPrompt,
   ProcessCrashAlert,
 } from '@shared/types';
 import { computeConflicts, computeDependencyIssues } from '@shared/conflicts';
@@ -26,6 +27,7 @@ import { GameFormModal } from '@/components/GameFormModal';
 import { ScanGamesModal } from '@/components/ScanGamesModal';
 import { DownloadsDrawer } from '@/components/DownloadsDrawer';
 import { FilePickerModal } from '@/components/FilePickerModal';
+import { ModInstallWizardModal } from '@/components/ModInstallWizardModal';
 
 function cleanErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? '未知错误');
@@ -56,6 +58,9 @@ export const App: React.FC = () => {
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
   const [updatingModId, setUpdatingModId] = useState<string | null>(null);
   const [lastCrashAlert, setLastCrashAlert] = useState<ProcessCrashAlert | null>(null);
+  const [pendingInstallPrompt, setPendingInstallPrompt] = useState<PendingModInstallPrompt | null>(
+    null
+  );
 
   const refreshState = useCallback(async () => {
     const state = await starApi.getState();
@@ -111,7 +116,11 @@ export const App: React.FC = () => {
         .installFromNxmUrl(ev.rawUrl)
         .then(async (mod) => {
           await refreshState();
-          toast.success(`Nexus 一键安装完成：${mod.name} v${mod.version}`);
+          if (mod) {
+            toast.success(`Nexus 一键安装完成：${mod.name} v${mod.version}`, {
+              description: mod.autoRouteNote || undefined,
+            });
+          }
         })
         .catch((err) => {
           const raw = err instanceof Error ? err.message : String(err);
@@ -153,11 +162,16 @@ export const App: React.FC = () => {
       });
     });
 
+    const unsubInstallPrompt = starApi.onInstallPrompt((prompt) => {
+      setPendingInstallPrompt(prompt);
+    });
+
     return () => {
       unsubState();
       unsubDownload();
       unsubNxm();
       unsubCrash();
+      unsubInstallPrompt();
     };
   }, [refreshState]);
 
@@ -358,7 +372,9 @@ export const App: React.FC = () => {
         [activeGame.id]: (prev[activeGame.id] ?? []).filter((u) => u.modId !== update.modId),
       }));
       await refreshState();
-      toast.success(`已升级 ${updated.name} 至 v${updated.version}`);
+      if (updated) {
+        toast.success(`已升级 ${updated.name} 至 v${updated.version}`);
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -397,9 +413,13 @@ export const App: React.FC = () => {
       for (const filePath of files) {
         try {
           const mod = await starApi.installLocalMod(activeGame.id, filePath);
-          toast.success(`已安装 Mod：${mod.name} v${mod.version}`);
+          if (mod) {
+            toast.success(`已安装 Mod：${mod.name} v${mod.version}`, {
+              description: mod.autoRouteNote || undefined,
+            });
+          }
         } catch (err) {
-          toast.error(`导入失败：${err instanceof Error ? err.message : String(err)}`);
+          toast.error(`导入失败：${cleanErrorMessage(err)}`);
         }
       }
       await refreshState();
@@ -449,10 +469,14 @@ export const App: React.FC = () => {
       if (!localPath) continue;
       try {
         const mod = await starApi.installLocalMod(activeGame.id, localPath);
-        toast.success(`拖放安装成功：${mod.name}`);
-        count++;
+        if (mod) {
+          toast.success(`拖放安装成功：${mod.name}`, {
+            description: mod.autoRouteNote || undefined,
+          });
+          count++;
+        }
       } catch (err) {
-        toast.error(`拖放安装失败：${err instanceof Error ? err.message : String(err)}`);
+        toast.error(`拖放安装失败：${cleanErrorMessage(err)}`);
       }
     }
     if (count > 0) await refreshState();
@@ -468,11 +492,15 @@ export const App: React.FC = () => {
       const mod = await starApi.installOnlineMod(activeGame.id, item, options);
       await refreshState();
       await refreshFrameworks(activeGame.id);
-      toast.success(`一键安装完成：${mod.name} v${mod.version}`, {
-        description: activeGame.installPath
-          ? '已入库并按规则同步部署'
-          : '已安全入库，绑定游戏目录或创建沙盒后即可一键部署',
-      });
+      if (mod) {
+        toast.success(`一键安装完成：${mod.name} v${mod.version}`, {
+          description:
+            mod.autoRouteNote ||
+            (activeGame.installPath
+              ? '已入库并按规则同步部署'
+              : '已安全入库，绑定游戏目录后即可一键部署'),
+        });
+      }
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
       const cleanMsg = cleanErrorMessage(err);
@@ -520,7 +548,11 @@ export const App: React.FC = () => {
     try {
       const mod = await starApi.installDirectUrl(activeGame.id, url, customName);
       await refreshState();
-      toast.success(`安装完成：${mod.name} v${mod.version}`);
+      if (mod) {
+        toast.success(`安装完成：${mod.name} v${mod.version}`, {
+          description: mod.autoRouteNote || undefined,
+        });
+      }
     } catch (err) {
       toast.error('直链 / nxm:// 安装失败', {
         description: cleanErrorMessage(err),
@@ -541,9 +573,34 @@ export const App: React.FC = () => {
 
   const handleRemoveMod = async (modId: string) => {
     if (!activeGame) return;
-    await starApi.removeMod(activeGame.id, modId);
-    await refreshState();
-    toast.success('已卸载所选 Mod');
+    try {
+      const res = await starApi.removeMod(activeGame.id, modId);
+      await refreshState();
+      await refreshFrameworks(activeGame.id);
+      toast.success(`已一键彻底卸载：${res.removedNames[0] || '所选 Mod'}`, {
+        description: res.syncedGameDir
+          ? '已同步清理游戏目录中的 Mod 文件并还原原版备份'
+          : '已从暂存仓库中移除',
+      });
+    } catch (err) {
+      toast.error(`卸载失败：${cleanErrorMessage(err)}`);
+    }
+  };
+
+  const handleRemoveModsBatch = async (modIds: string[]) => {
+    if (!activeGame || modIds.length === 0) return;
+    try {
+      const res = await starApi.removeModsBatch(activeGame.id, modIds);
+      await refreshState();
+      await refreshFrameworks(activeGame.id);
+      toast.success(`已批量彻底卸载 ${res.removedNames.length} 个 Mod`, {
+        description: res.syncedGameDir
+          ? '已同步清理游戏目录文件并还原原版备份'
+          : '已全部从暂存仓库移除',
+      });
+    } catch (err) {
+      toast.error(`批量卸载失败：${cleanErrorMessage(err)}`);
+    }
   };
 
   const handleMoveOrder = async (modId: string, direction: 'up' | 'down') => {
@@ -699,6 +756,7 @@ export const App: React.FC = () => {
               updatingModId={updatingModId}
               onToggleMod={handleToggleMod}
               onRemoveMod={handleRemoveMod}
+              onRemoveModsBatch={handleRemoveModsBatch}
               onMoveOrder={handleMoveOrder}
               onOpenModFolder={(modId) => starApi.openModFolder(activeGame.id, modId)}
               onOpenExternal={(url) => starApi.openExternal(url)}
@@ -816,7 +874,7 @@ export const App: React.FC = () => {
               松开鼠标，一键安装到「{activeGame.name}」
             </h3>
             <p className="mt-1.5 text-[13px] text-[#52525B]">
-              支持拖入 <span className="font-mono-data text-[#0D0D0D]">.zip</span> 压缩包、Mod 文件夹或单个{' '}
+              支持拖入 <span className="font-mono-data text-[#0D0D0D]">.zip / .7z / .rar</span> 压缩包、Mod 文件夹或单个{' '}
               <span className="font-mono-data text-[#0D0D0D]">.pak / .dll</span> 文件
             </p>
           </div>
@@ -881,6 +939,40 @@ export const App: React.FC = () => {
 
       {/* In-App Local Folder & File Browser Modal (Browser Preview Mode) */}
       <FilePickerModal />
+
+      {/* FOMOD / Multi-Variant / Official Standalone Installer Wizard */}
+      <ModInstallWizardModal
+        prompt={pendingInstallPrompt}
+        onResolve={async (pendingId, decision) => {
+          try {
+            const installed = await starApi.resolvePendingModInstall(pendingId, decision);
+            setPendingInstallPrompt(null);
+            await refreshState();
+            if (activeGame) await refreshFrameworks(activeGame.id);
+            toast.success(`已按所选配置安装：${installed.name} v${installed.version}`, {
+              description: installed.autoRouteNote || '已自动归位并同步部署',
+            });
+          } catch (err) {
+            toast.error(`安装失败：${cleanErrorMessage(err)}`);
+          }
+        }}
+        onLaunchInstaller={async (pendingId) => {
+          try {
+            const res = await starApi.launchPendingInstaller(pendingId);
+            setPendingInstallPrompt(null);
+            toast.success('已启动官方安装程序', {
+              description: res.installerPath,
+            });
+          } catch (err) {
+            toast.error(`启动安装程序失败：${cleanErrorMessage(err)}`);
+          }
+        }}
+        onOpenFolder={(dirPath) => starApi.openPath(dirPath)}
+        onCancel={async (pendingId) => {
+          await starApi.cancelPendingModInstall(pendingId).catch(() => {});
+          setPendingInstallPrompt(null);
+        }}
+      />
 
       {/* Crisp Light GPT-Style Toasts with richColors for clear error/warning states */}
       <Toaster

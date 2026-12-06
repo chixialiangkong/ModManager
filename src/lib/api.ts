@@ -4,6 +4,7 @@ import type {
   CloudflareTestProgress,
   DownloadTask,
   NxmIncomingEvent,
+  PendingModInstallPrompt,
   ProcessCrashAlert,
 } from '@shared/types';
 import { openInAppPicker } from './pickerBridge';
@@ -33,6 +34,7 @@ const stateListeners = new Set<(s: AppStatePayload) => void>();
 const downloadListeners = new Set<(t: DownloadTask) => void>();
 const crashListeners = new Set<(a: ProcessCrashAlert) => void>();
 const cfProgressListeners = new Set<(p: CloudflareTestProgress) => void>();
+const installPromptListeners = new Set<(p: PendingModInstallPrompt) => void>();
 
 function ensureSse() {
   if (sharedEs || typeof EventSource === 'undefined') return;
@@ -52,6 +54,10 @@ function ensureSse() {
   sharedEs.addEventListener('cfProgress', (ev) => {
     const data = JSON.parse((ev as MessageEvent).data) as CloudflareTestProgress;
     for (const cb of cfProgressListeners) cb(data);
+  });
+  sharedEs.addEventListener('installPrompt', (ev) => {
+    const data = JSON.parse((ev as MessageEvent).data) as PendingModInstallPrompt;
+    for (const cb of installPromptListeners) cb(data);
   });
 }
 
@@ -92,6 +98,11 @@ const webFallbackAPI: StarAPI = {
   setAllModsEnabled: (gameId, enabled) => rpc('setAllModsEnabled', gameId, enabled),
   reorderLoadOrder: (gameId, orderedModIds) => rpc('reorderLoadOrder', gameId, orderedModIds),
   removeMod: (gameId, modId) => rpc('removeMod', gameId, modId),
+  removeModsBatch: (gameId, modIds) => rpc('removeModsBatch', gameId, modIds),
+  resolvePendingModInstall: (pendingId, decision) =>
+    rpc('resolvePendingModInstall', pendingId, decision),
+  launchPendingInstaller: (pendingId) => rpc('launchPendingInstaller', pendingId),
+  cancelPendingModInstall: (pendingId) => rpc('cancelPendingModInstall', pendingId),
 
   deployGame: (gameId) => rpc('deployGame', gameId),
   purgeGame: (gameId) => rpc('purgeGame', gameId),
@@ -130,7 +141,7 @@ const webFallbackAPI: StarAPI = {
   pickFiles: async (options) => {
     const exts = options?.filters
       ? Array.from(new Set(options.filters.flatMap((f) => f.extensions)))
-      : ['zip', 'pak', 'dll', 'esp', 'esm', 'exe', 'bat', 'cmd'];
+      : ['zip', '7z', 'rar', 'pak', 'dll', 'esp', 'esm', 'exe', 'bat', 'cmd'];
     const picked = await openInAppPicker({
       mode: 'file',
       title: options?.title || '选择文件',
@@ -179,6 +190,11 @@ const webFallbackAPI: StarAPI = {
     ensureSse();
     cfProgressListeners.add(cb);
     return () => cfProgressListeners.delete(cb);
+  },
+  onInstallPrompt: (cb) => {
+    ensureSse();
+    installPromptListeners.add(cb);
+    return () => installPromptListeners.delete(cb);
   },
 };
 

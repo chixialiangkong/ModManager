@@ -44,6 +44,7 @@ export function starDevApiPlugin(): Plugin {
         onDownloadUpdate: (task: DownloadTask) => broadcast('download', task),
         onProcessCrash: (alert: ProcessCrashAlert) => broadcast('crash', alert),
         onCfTestProgress: (progress) => broadcast('cfProgress', progress),
+        onInstallPrompt: (prompt) => broadcast('installPrompt', prompt),
       });
 
       server.middlewares.use('/api/poster', async (req: IncomingMessage, res: ServerResponse) => {
@@ -211,7 +212,22 @@ export function starDevApiPlugin(): Plugin {
               result = eng.reorderLoadOrder(args[0] as string, args[1] as string[]);
               break;
             case 'removeMod':
-              result = eng.removeMod(args[0] as string, args[1] as string);
+              result = await eng.removeMod(args[0] as string, args[1] as string);
+              break;
+            case 'removeModsBatch':
+              result = await eng.removeModsBatch(args[0] as string, args[1] as string[]);
+              break;
+            case 'resolvePendingModInstall':
+              result = await eng.resolvePendingModInstall(
+                args[0] as string,
+                args[1] as { mode: 'apply-options' | 'force-direct'; selectedOptionIds?: string[] }
+              );
+              break;
+            case 'launchPendingInstaller':
+              result = eng.launchPendingInstaller(args[0] as string);
+              break;
+            case 'cancelPendingModInstall':
+              result = eng.cancelPendingModInstall(args[0] as string);
               break;
             case 'deployGame':
               result = await eng.deployGame(args[0] as string);

@@ -34,6 +34,12 @@
       "build/icon.png",
       "!node_modules/**/*"
     ],
+    "extraResources": [
+      {
+        "from": "build/tools/7za.exe",
+        "to": "tools/7za.exe"
+      }
+    ],
     "protocols": [
       {
         "name": "Nexus Mods Protocol",

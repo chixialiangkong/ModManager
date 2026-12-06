@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import AdmZip from 'adm-zip';
 import type {
   ActivityLogEntry,
   AppSettings,
@@ -17,12 +16,14 @@ import type {
   DownloadMirror,
   DownloadTask,
   EnginePreset,
+  FomodFileMapping,
   FrameworkStatusItem,
   GameConfig,
   GameProfile,
   InstalledMod,
   ModUpdateInfo,
   OnlineModItem,
+  PendingModInstallPrompt,
   PosterSearchResult,
   PreflightReport,
   ProcessCrashAlert,
@@ -63,6 +64,41 @@ import {
   testNexusViaCloudflareIp,
 } from './cloudflareOptimizer';
 import { testDohProvider } from './dohResolver';
+import { extractArchiveStreaming, isSupportedArchivePath } from './archiveExtractor';
+import { inspectExtractedArchive, type ArchiveInspectionResult } from './archiveInspector';
+
+interface PendingInstallContext {
+  prompt: PendingModInstallPrompt;
+  gameId: string;
+  modId: string;
+  modStagingRoot: string;
+  rawExtractDir: string;
+  filesDir: string;
+  baseName: string;
+  inspection: ArchiveInspectionResult;
+  metaOverride?: Partial<InstalledMod>;
+  cleanupArchivePath?: string;
+}
+
+const ROOT_LOADER_FILENAMES = new Set([
+  'winhttp.dll',
+  'doorstop_config.ini',
+  'dinput8.dll',
+  'dxgi.dll',
+  'version.dll',
+  'bink2w64.dll',
+  'xinput1_3.dll',
+  'd3d11.dll',
+  'dwmapi.dll',
+  'd3dcompiler_46e.dll',
+  'reshade.ini',
+  'enbseries.ini',
+  'enblocal.ini',
+  'skse64_loader.exe',
+  'f4se_loader.exe',
+  'sfse_loader.exe',
+  'ue4ss.dll',
+]);
 
 interface PersistedState {
   games: GameConfig[];
@@ -78,6 +114,7 @@ export interface ModEngineHooks {
   onStateChange?: (state: AppStatePayload) => void;
   onProcessCrash?: (alert: ProcessCrashAlert) => void;
   onCfTestProgress?: (progress: import('../../shared/types').CloudflareTestProgress) => void;
+  onInstallPrompt?: (prompt: PendingModInstallPrompt) => void;
 }
 
 function uid(prefix: string): string {
@@ -291,7 +328,8 @@ export class ModEngine {
   private hooks: ModEngineHooks;
   private tasks = new Map<string, DownloadTask>();
   private activeDownloads = new Map<string, AbortController>();
-  private retryJobs = new Map<string, () => Promise<InstalledMod>>();
+  private retryJobs = new Map<string, () => Promise<InstalledMod | null>>();
+  private pendingInstalls = new Map<string, PendingInstallContext>();
 
   constructor(userDataDir: string, isElectron: boolean, hooks: ModEngineHooks = {}) {
     this.userDataDir = userDataDir;
@@ -410,6 +448,7 @@ export class ModEngine {
         downloadMultiThreadEnabled: true,
         downloadThreads: 8,
         downloadCdnRaceEnabled: true,
+        autoDeleteDownloadedArchive: true,
       },
       logs: [
         {
@@ -869,7 +908,7 @@ export class ModEngine {
         isFramework: true,
       });
       return {
-        message: `已一键安装核心框架 ${installed.name} v${installed.version} 至游戏根目录`,
+        message: `已一键安装核心框架 ${installed?.name || pkg.name} v${installed?.version || pkg.version} 至游戏根目录`,
       };
     }
 
@@ -1088,7 +1127,7 @@ export class ModEngine {
     return updates;
   }
 
-  async updateInstalledMod(gameId: string, update: ModUpdateInfo): Promise<InstalledMod> {
+  async updateInstalledMod(gameId: string, update: ModUpdateInfo): Promise<InstalledMod | null> {
     const mods = this.state.modsByGame[gameId] ?? [];
     const existing = mods.find((m) => m.id === update.modId);
     if (!update.onlineItem) {
@@ -1125,7 +1164,7 @@ export class ModEngine {
 
   // ==================== Real nxm:// Link Installer ====================
 
-  async installFromNxmUrl(rawUrl: string, preferredGameId?: string): Promise<InstalledMod> {
+  async installFromNxmUrl(rawUrl: string, preferredGameId?: string): Promise<InstalledMod | null> {
     const u = new URL(rawUrl.trim());
     if (u.protocol !== 'nxm:') {
       throw new Error('无效的 nxm:// 链接格式');
@@ -1220,7 +1259,7 @@ export class ModEngine {
     return { installPath: sandboxDir, executablePath: game.executablePath };
   }
 
-  // ==================== Mod Structure Normalization ====================
+  // ==================== Mod Structure Normalization (Smart Auto-Routing) ====================
 
   private normalizeStagedLayout(
     rawDir: string,
@@ -1236,27 +1275,50 @@ export class ModEngine {
       description?: string;
       dependencies?: string[];
       website_url?: string;
+      UniqueID?: string;
+      Name?: string;
+      Author?: string;
+      Version?: string;
+      Description?: string;
     };
     iconDataUrl?: string;
     autoBaseSubdir: string;
+    autoRouteNote?: string;
   } {
     fs.mkdirSync(finalDir, { recursive: true });
 
-    const engineRoots = new Set(['bepinex', 'plugins', 'patchers', 'config', 'data', 'content', 'natives', 'mods']);
+    const engineRoots = new Set([
+      'bepinex',
+      'plugins',
+      'patchers',
+      'monomod',
+      'config',
+      'data',
+      'content',
+      'binaries',
+      'natives',
+      'reframework',
+      'mods',
+      'skse',
+      'f4se',
+      'sfse',
+    ]);
     let workDir = rawDir;
+    let unwrappedFolderName = modSafeName;
     for (let depth = 0; depth < 3; depth++) {
       const entries = fs.readdirSync(workDir, { withFileTypes: true }).filter((e) => e.name !== '__MACOSX');
       if (entries.length === 1 && entries[0].isDirectory()) {
         if (engineRoots.has(entries[0].name.toLowerCase())) {
           break;
         }
+        unwrappedFolderName = entries[0].name;
         workDir = path.join(workDir, entries[0].name);
       } else {
         break;
       }
     }
 
-    // Parse Thunderstore manifest.json & icon.png if present
+    // Parse Thunderstore OR Stardew Valley (SMAPI) manifest.json & icon.png if present
     let manifest:
       | {
           name?: string;
@@ -1265,14 +1327,27 @@ export class ModEngine {
           description?: string;
           dependencies?: string[];
           website_url?: string;
+          UniqueID?: string;
+          Name?: string;
+          Author?: string;
+          Version?: string;
+          Description?: string;
         }
       | undefined;
     const manifestPath = path.join(workDir, 'manifest.json');
     if (fs.existsSync(manifestPath)) {
       try {
-        manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+        const rawJson = fs.readFileSync(manifestPath, 'utf-8').replace(/^\uFEFF/, '');
+        const parsed = JSON.parse(rawJson);
+        manifest = {
+          ...parsed,
+          name: parsed.name || parsed.Name,
+          version_number: parsed.version_number || parsed.Version,
+          author: parsed.author || parsed.Author,
+          description: parsed.description || parsed.Description,
+        };
       } catch {
-        // ignore
+        // ignore JSON with comments or non-standard syntax
       }
     }
 
@@ -1289,17 +1364,27 @@ export class ModEngine {
       }
     }
 
-    // Special smart handling for Thunderstore BepInExPack packages:
-    // They contain a `BepInExPack/` or `BepInExPack_Valheim/` folder holding `winhttp.dll`, `doorstop_config.ini`, `BepInEx/`
     const topEntries = fs
       .readdirSync(workDir, { withFileTypes: true })
       .filter((e) => e.name !== '__MACOSX');
+    const topLower = new Set(topEntries.map((e) => e.name.toLowerCase()));
+    const allRelFiles = walkFiles(workDir);
+    const modSubdir = cleanSubdir(game.modSubdir);
+    let autoBaseSubdir = modSubdir;
+    let autoRouteNote: string | undefined;
+
+    // 1. Thunderstore BepInExPack packages -> game root (/)
     const bepPackDir = topEntries.find(
       (e) => e.isDirectory() && /^bepinexpack/i.test(e.name)
     );
     if (bepPackDir) {
       copyDirRecursive(path.join(workDir, bepPackDir.name), finalDir);
-      return { manifest, iconDataUrl, autoBaseSubdir: '' };
+      return {
+        manifest,
+        iconDataUrl,
+        autoBaseSubdir: '',
+        autoRouteNote: '自动识别 BepInEx 核心框架 → /游戏根目录',
+      };
     }
 
     if (forceRootLayout) {
@@ -1318,15 +1403,47 @@ export class ModEngine {
       return { manifest, iconDataUrl, autoBaseSubdir: '' };
     }
 
-    const topLower = new Set(topEntries.map((e) => e.name.toLowerCase()));
-    const modSubdir = cleanSubdir(game.modSubdir);
-    let autoBaseSubdir = modSubdir;
+    // 2. Stardew Valley SMAPI Mod (`manifest.json` with `UniqueID`) -> Mods/<FolderName>/
+    if (manifest?.UniqueID) {
+      const smapiBase = modSubdir || 'Mods';
+      const folderName = sanitizeSegment(unwrappedFolderName || modSafeName);
+      const target = path.join(finalDir, smapiBase, folderName);
+      copyDirRecursive(workDir, target);
+      return {
+        manifest,
+        iconDataUrl,
+        autoBaseSubdir: smapiBase,
+        autoRouteNote: `自动识别 SMAPI 模组 → /${smapiBase}/${folderName}`,
+      };
+    }
 
+    // 3. Universal Root-Level Loader / Injector DLLs (winhttp.dll, dinput8.dll, dxgi.dll, ReShade, SKSE/SFSE loader...)
+    const hasRootLoaderFile = topEntries.some(
+      (e) => e.isFile() && ROOT_LOADER_FILENAMES.has(e.name.toLowerCase())
+    );
+    if (hasRootLoaderFile && game.engine !== 'unreal') {
+      copyDirRecursive(workDir, finalDir);
+      return {
+        manifest,
+        iconDataUrl,
+        autoBaseSubdir: '',
+        autoRouteNote: '自动识别根加载器 / 注入补丁 → /游戏根目录',
+      };
+    }
+
+    // 4. Engine-specific Smart Auto-Routing
     if (game.engine === 'bepinex') {
       if (topLower.has('bepinex')) {
         copyDirRecursive(workDir, finalDir);
         autoBaseSubdir = '';
-      } else if (topLower.has('plugins') || topLower.has('patchers') || topLower.has('config')) {
+        autoRouteNote = '自动识别完整 BepInEx 目录 → /游戏根目录';
+      } else if (
+        topLower.has('plugins') ||
+        topLower.has('patchers') ||
+        topLower.has('monomod') ||
+        topLower.has('config') ||
+        topLower.has('core')
+      ) {
         const bepTarget = path.join(finalDir, 'BepInEx');
         fs.mkdirSync(bepTarget, { recursive: true });
         for (const entry of topEntries) {
@@ -1335,7 +1452,13 @@ export class ModEngine {
             continue;
           }
           const src = path.join(workDir, entry.name);
-          if (lower === 'plugins' || lower === 'patchers' || lower === 'config' || lower === 'core') {
+          if (
+            lower === 'plugins' ||
+            lower === 'patchers' ||
+            lower === 'monomod' ||
+            lower === 'config' ||
+            lower === 'core'
+          ) {
             copyDirRecursive(src, path.join(bepTarget, entry.name));
           } else {
             const fallbackPlugin = path.join(bepTarget, 'plugins', modSafeName);
@@ -1348,8 +1471,36 @@ export class ModEngine {
           }
         }
         autoBaseSubdir = '';
+        autoRouteNote = topLower.has('patchers')
+          ? '自动识别 BepInEx 补丁结构 → /BepInEx/patchers'
+          : topLower.has('monomod')
+            ? '自动识别 MonoMod 结构 → /BepInEx/monomod'
+            : '自动识别 BepInEx 子目录结构 → /BepInEx';
       } else {
-        const target = modSubdir ? path.join(finalDir, modSubdir) : finalDir;
+        // Smart inspect standalone DLLs / cfgs!
+        const dllFiles = allRelFiles.filter((f) => f.toLowerCase().endsWith('.dll'));
+        const isMonoMod = dllFiles.length > 0 && dllFiles.every((f) => f.toLowerCase().endsWith('.mm.dll'));
+        const isPatcher =
+          dllFiles.length > 0 &&
+          dllFiles.every((f) => /(patcher|preloader|doorstop|hookgen)/i.test(path.basename(f)));
+        const isPureConfig =
+          dllFiles.length === 0 &&
+          allRelFiles.length > 0 &&
+          allRelFiles.every((f) => /\.(cfg|ini|json|txt|md)$/i.test(f));
+
+        let smartSubdir = modSubdir || 'BepInEx/plugins';
+        if (isMonoMod) {
+          smartSubdir = 'BepInEx/monomod';
+          autoRouteNote = '自动识别 MonoMod 补丁 (.mm.dll) → /BepInEx/monomod';
+        } else if (isPatcher) {
+          smartSubdir = 'BepInEx/patchers';
+          autoRouteNote = '自动识别 Preloader/Patcher 补丁 → /BepInEx/patchers';
+        } else if (isPureConfig) {
+          smartSubdir = 'BepInEx/config';
+          autoRouteNote = '自动识别 BepInEx 配置文件 → /BepInEx/config';
+        }
+        autoBaseSubdir = smartSubdir;
+        const target = path.join(finalDir, smartSubdir);
         fs.mkdirSync(target, { recursive: true });
         for (const entry of topEntries) {
           const lower = entry.name.toLowerCase();
@@ -1365,33 +1516,83 @@ export class ModEngine {
         }
       }
     } else if (game.engine === 'unreal') {
-      const target = modSubdir ? path.join(finalDir, modSubdir) : finalDir;
-      fs.mkdirSync(target, { recursive: true });
-      const allFiles = walkFiles(workDir);
-      const hasPak = allFiles.some((f) => /\.(pak|ucas|utoc)$/i.test(f));
-      if (hasPak && !topLower.has('content')) {
-        for (const rel of allFiles) {
+      const detectedBin64 =
+        (game.installPath && findSubdirMatching(game.installPath, 'binaries/win64', 4)) ||
+        'Binaries/Win64';
+      const hasUe4ssCore = allRelFiles.some((f) =>
+        /(^|\/)(ue4ss-settings\.ini|dwmapi\.dll|ue4ss\.dll|xinput1_3\.dll)$/i.test(f)
+      );
+      const hasUe4ssLua = allRelFiles.some((f) => /(^|\/)scripts\/main\.lua$/i.test(f));
+      const hasPak = allRelFiles.some((f) => /\.(pak|ucas|utoc)$/i.test(f));
+
+      if (hasUe4ssCore && !topLower.has('binaries')) {
+        const target = path.join(finalDir, detectedBin64);
+        copyDirRecursive(workDir, target);
+        autoBaseSubdir = detectedBin64;
+        autoRouteNote = `自动识别 UE4SS 核心注入器 → /${detectedBin64}`;
+      } else if (hasUe4ssLua && !topLower.has('binaries') && !topLower.has('mods')) {
+        const luaSubdir = `${detectedBin64}/Mods/${sanitizeSegment(unwrappedFolderName || modSafeName)}`;
+        const target = path.join(finalDir, luaSubdir);
+        copyDirRecursive(workDir, target);
+        autoBaseSubdir = `${detectedBin64}/Mods`;
+        autoRouteNote = `自动识别 UE4SS Lua 模组 → /${luaSubdir}`;
+      } else if (hasPak && !topLower.has('content')) {
+        const target = modSubdir ? path.join(finalDir, modSubdir) : finalDir;
+        fs.mkdirSync(target, { recursive: true });
+        for (const rel of allRelFiles) {
           if (/\.(pak|ucas|utoc)$/i.test(rel)) {
             fs.copyFileSync(path.join(workDir, rel), path.join(target, path.basename(rel)));
           }
         }
-      } else if (topLower.has('content')) {
+        autoRouteNote = `自动识别虚幻 Pak 资源 → /${modSubdir || '游戏根目录'}`;
+      } else if (topLower.has('content') || topLower.has('binaries')) {
         copyDirRecursive(workDir, finalDir);
         autoBaseSubdir = '';
+        autoRouteNote = '自动识别完整虚幻目录结构 → /游戏根目录';
       } else {
+        const target = modSubdir ? path.join(finalDir, modSubdir) : finalDir;
         copyDirRecursive(workDir, target);
       }
     } else if (game.engine === 'bethesda') {
       if (topLower.has('data')) {
         copyDirRecursive(workDir, finalDir);
         autoBaseSubdir = '';
+        autoRouteNote = '自动识别完整 Data 目录 → /游戏根目录';
+      } else {
+        const target = modSubdir ? path.join(finalDir, modSubdir) : finalDir;
+        copyDirRecursive(workDir, target);
+        if (topLower.has('skse') || topLower.has('f4se') || topLower.has('sfse')) {
+          autoRouteNote = `自动识别脚本扩展插件 → /${modSubdir || 'Data'}`;
+        }
+      }
+    } else if (game.engine === 're-engine') {
+      const hasStandaloneLua =
+        !topLower.has('reframework') &&
+        !topLower.has('natives') &&
+        allRelFiles.some((f) => f.toLowerCase().endsWith('.lua'));
+      if (topLower.has('reframework') || topLower.has('natives')) {
+        copyDirRecursive(workDir, finalDir);
+        autoBaseSubdir = '';
+        autoRouteNote = topLower.has('reframework')
+          ? '自动识别 REFramework 目录 → /游戏根目录'
+          : '自动识别 RE 引擎 natives 材质 → /游戏根目录';
+      } else if (hasStandaloneLua) {
+        const target = path.join(finalDir, 'reframework/autorun');
+        copyDirRecursive(workDir, target);
+        autoBaseSubdir = 'reframework/autorun';
+        autoRouteNote = '自动识别 REFramework Lua 脚本 → /reframework/autorun';
       } else {
         const target = modSubdir ? path.join(finalDir, modSubdir) : finalDir;
         copyDirRecursive(workDir, target);
       }
     } else {
-      const target = modSubdir ? path.join(finalDir, modSubdir) : finalDir;
-      copyDirRecursive(workDir, target);
+      if (topLower.has('mods') && modSubdir.toLowerCase() === 'mods') {
+        copyDirRecursive(workDir, finalDir);
+        autoBaseSubdir = '';
+      } else {
+        const target = modSubdir ? path.join(finalDir, modSubdir) : finalDir;
+        copyDirRecursive(workDir, target);
+      }
     }
 
     if (walkFiles(finalDir).length === 0) {
@@ -1399,37 +1600,144 @@ export class ModEngine {
       copyDirRecursive(workDir, target);
     }
 
-    return { manifest, iconDataUrl, autoBaseSubdir };
+    return { manifest, iconDataUrl, autoBaseSubdir, autoRouteNote };
   }
 
-  private safeExtractZip(zipPath: string, destDir: string): void {
-    const zip = new AdmZip(zipPath);
-    const resolvedDest = path.resolve(destDir);
-    fs.mkdirSync(resolvedDest, { recursive: true });
-
-    for (const entry of zip.getEntries()) {
-      const entryName = entry.entryName.replace(/\\/g, '/');
-      if (!entryName || entryName.startsWith('__MACOSX/')) continue;
-      const targetPath = path.resolve(resolvedDest, entryName);
-      if (!targetPath.startsWith(resolvedDest + path.sep) && targetPath !== resolvedDest) {
-        continue;
+  private safeCleanupArchive(archivePath?: string): void {
+    if (!archivePath) return;
+    try {
+      // Only ever auto-delete files inside our own downloads cache directory!
+      const dlDir = path.resolve(this.userDataDir, 'downloads');
+      const target = path.resolve(archivePath);
+      if (target.toLowerCase().startsWith(dlDir.toLowerCase() + path.sep)) {
+        fs.rmSync(target, { force: true });
+        fs.rmSync(`${target}.starpart`, { force: true });
+        fs.rmSync(`${target}.starmeta.json`, { force: true });
       }
-      if (entry.isDirectory) {
-        fs.mkdirSync(targetPath, { recursive: true });
-      } else {
-        fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-        fs.writeFileSync(targetPath, entry.getData());
-      }
+    } catch {
+      // non-fatal
     }
   }
 
-  // ==================== Install Local Mod ====================
+  private async finalizeNormalizedMod(
+    game: GameConfig,
+    modId: string,
+    modStagingRoot: string,
+    sourceDirToNormalize: string,
+    filesDir: string,
+    baseName: string,
+    metaOverride?: Partial<InstalledMod>,
+    cleanupArchivePath?: string
+  ): Promise<InstalledMod> {
+    const forceRoot =
+      metaOverride?.isFramework === true ||
+      (metaOverride?.targetSubdirOverride !== undefined && metaOverride?.targetSubdirOverride !== null);
+
+    const { manifest, iconDataUrl, autoBaseSubdir, autoRouteNote } = this.normalizeStagedLayout(
+      sourceDirToNormalize,
+      filesDir,
+      game,
+      sanitizeSegment(metaOverride?.name || baseName),
+      forceRoot
+    );
+
+    const rawDir = path.join(modStagingRoot, '_raw');
+    if (fs.existsSync(rawDir)) fs.rmSync(rawDir, { recursive: true, force: true });
+    const assembledDir = path.join(modStagingRoot, '_assembled');
+    if (fs.existsSync(assembledDir)) fs.rmSync(assembledDir, { recursive: true, force: true });
+
+    const files = walkFiles(filesDir);
+    const sizeBytes = dirSizeBytes(filesDir);
+    const now = new Date().toISOString();
+
+    const mod: InstalledMod = {
+      id: modId,
+      gameId: game.id,
+      name: (metaOverride?.name || manifest?.name || baseName).replace(/_/g, ' '),
+      fullName: metaOverride?.fullName || manifest?.name || baseName,
+      version: metaOverride?.version || manifest?.version_number || '1.0.0',
+      author: metaOverride?.author || manifest?.author || '本地导入',
+      description: metaOverride?.description || manifest?.description || '从本地压缩包或目录导入的 Mod。',
+      source: metaOverride?.source || 'local',
+      sourceId: metaOverride?.sourceId,
+      sourceUrl: metaOverride?.sourceUrl || manifest?.website_url,
+      nexusModId: metaOverride?.nexusModId,
+      nexusDomain: metaOverride?.nexusDomain,
+      iconUrl: metaOverride?.iconUrl || iconDataUrl,
+      categories: metaOverride?.categories?.length ? metaOverride.categories : ['本地导入'],
+      dependencies: metaOverride?.dependencies ?? manifest?.dependencies ?? [],
+      files,
+      autoBaseSubdir,
+      autoRouteNote,
+      targetSubdirOverride: metaOverride?.targetSubdirOverride ?? null,
+      isFramework: metaOverride?.isFramework,
+      sizeBytes,
+      installedAt: now,
+      updatedAt: now,
+    };
+
+    const list = this.state.modsByGame[game.id] ?? [];
+    const existingIdx = list.findIndex(
+      (m) =>
+        (mod.sourceId && m.sourceId === mod.sourceId) ||
+        (mod.fullName && m.fullName?.toLowerCase() === mod.fullName.toLowerCase() && mod.source === m.source)
+    );
+
+    if (existingIdx >= 0) {
+      const old = list[existingIdx];
+      if (mod.targetSubdirOverride === null && old.targetSubdirOverride !== undefined) {
+        mod.targetSubdirOverride = old.targetSubdirOverride;
+      }
+      const oldDir = this.getModStagingDir(game.id, old.id);
+      if (fs.existsSync(oldDir)) {
+        fs.rmSync(oldDir, { recursive: true, force: true });
+      }
+      list.splice(existingIdx, 1, mod);
+      for (const p of game.profiles) {
+        p.enabledModIds = p.enabledModIds.map((id) => (id === old.id ? mod.id : id));
+        p.loadOrder = p.loadOrder.map((id) => (id === old.id ? mod.id : id));
+      }
+    } else {
+      list.push(mod);
+      const active = this.getActiveProfile(game);
+      if (!active.enabledModIds.includes(mod.id)) {
+        active.enabledModIds.push(mod.id);
+      }
+      if (!active.loadOrder.includes(mod.id)) {
+        active.loadOrder.push(mod.id);
+      }
+      active.updatedAt = now;
+    }
+
+    this.state.modsByGame[game.id] = list;
+    game.hasPendingChanges = true;
+    this.addLog(
+      'success',
+      `已安装 Mod：${mod.name} v${mod.version}`,
+      autoRouteNote ? `${autoRouteNote}（${files.length} 个文件）` : `包含 ${files.length} 个文件`
+    );
+
+    if (this.state.settings.autoDeployOnInstall && game.installPath && fs.existsSync(game.installPath)) {
+      await this.deployGame(game.id);
+    } else {
+      this.emitState();
+    }
+
+    if (this.state.settings.autoDeleteDownloadedArchive !== false) {
+      this.safeCleanupArchive(cleanupArchivePath);
+    }
+
+    return mod;
+  }
+
+  // ==================== Install Local Mod (Streaming .zip/.7z/.rar + FOMOD/Variant/Installer Wizard) ====================
 
   async installLocalMod(
     gameId: string,
     sourcePath: string,
-    metaOverride?: Partial<InstalledMod>
-  ): Promise<InstalledMod> {
+    metaOverride?: Partial<InstalledMod>,
+    internalOptions?: { cleanupArchivePath?: string; skipInteractiveInspect?: boolean }
+  ): Promise<InstalledMod | null> {
     const game = this.getGameOrThrow(gameId);
     if (!fs.existsSync(sourcePath)) {
       throw new Error(`找不到本地文件或目录：${sourcePath}`);
@@ -1447,105 +1755,244 @@ export class ModEngine {
     try {
       if (stat.isDirectory()) {
         copyDirRecursive(sourcePath, rawExtractDir);
-      } else if (sourcePath.toLowerCase().endsWith('.zip')) {
-        this.safeExtractZip(sourcePath, rawExtractDir);
+      } else if (isSupportedArchivePath(sourcePath)) {
+        const res = await extractArchiveStreaming(sourcePath, rawExtractDir);
+        this.addLog('info', `流式解压完成：${path.basename(sourcePath)}`, `${res.kind.toUpperCase()} · ${res.engine}`);
       } else {
         fs.copyFileSync(sourcePath, path.join(rawExtractDir, path.basename(sourcePath)));
       }
 
-      const forceRoot =
-        metaOverride?.isFramework === true ||
-        (metaOverride?.targetSubdirOverride !== undefined && metaOverride?.targetSubdirOverride !== null);
+      const skipInspect =
+        internalOptions?.skipInteractiveInspect === true || metaOverride?.isFramework === true;
+      if (!skipInspect) {
+        const inspection = inspectExtractedArchive(rawExtractDir, game);
+        if (inspection.kind !== 'direct') {
+          const pendingId = uid('pending');
+          const prompt: PendingModInstallPrompt = {
+            pendingId,
+            gameId,
+            modName: (metaOverride?.name || baseName).replace(/_/g, ' '),
+            version: metaOverride?.version || '1.0.0',
+            kind: inspection.kind,
+            summary: inspection.summary || '该 Mod 需要你确认安装选项。',
+            extractedDir: rawExtractDir,
+            installerPath: inspection.installerPath,
+            installerName: inspection.installerName,
+            groups: inspection.groups,
+          };
 
-      const { manifest, iconDataUrl, autoBaseSubdir } = this.normalizeStagedLayout(
+          this.pendingInstalls.set(pendingId, {
+            prompt,
+            gameId,
+            modId,
+            modStagingRoot,
+            rawExtractDir,
+            filesDir,
+            baseName,
+            inspection,
+            metaOverride,
+            cleanupArchivePath: internalOptions?.cleanupArchivePath,
+          });
+          this.addLog('info', `待确认安装：${prompt.modName}`, prompt.summary);
+          this.hooks.onInstallPrompt?.(prompt);
+          this.emitState();
+          return null;
+        }
+      }
+
+      return await this.finalizeNormalizedMod(
+        game,
+        modId,
+        modStagingRoot,
         rawExtractDir,
         filesDir,
-        game,
-        sanitizeSegment(metaOverride?.name || baseName),
-        forceRoot
+        baseName,
+        metaOverride,
+        internalOptions?.cleanupArchivePath
       );
-
-      fs.rmSync(rawExtractDir, { recursive: true, force: true });
-
-      const files = walkFiles(filesDir);
-      const sizeBytes = dirSizeBytes(filesDir);
-      const now = new Date().toISOString();
-
-      const mod: InstalledMod = {
-        id: modId,
-        gameId,
-        name: (metaOverride?.name || manifest?.name || baseName).replace(/_/g, ' '),
-        fullName: metaOverride?.fullName || manifest?.name || baseName,
-        version: metaOverride?.version || manifest?.version_number || '1.0.0',
-        author: metaOverride?.author || manifest?.author || '本地导入',
-        description: metaOverride?.description || manifest?.description || '从本地压缩包或目录导入的 Mod。',
-        source: metaOverride?.source || 'local',
-        sourceId: metaOverride?.sourceId,
-        sourceUrl: metaOverride?.sourceUrl || manifest?.website_url,
-        nexusModId: metaOverride?.nexusModId,
-        nexusDomain: metaOverride?.nexusDomain,
-        iconUrl: metaOverride?.iconUrl || iconDataUrl,
-        categories: metaOverride?.categories?.length ? metaOverride.categories : ['本地导入'],
-        dependencies: metaOverride?.dependencies ?? manifest?.dependencies ?? [],
-        files,
-        autoBaseSubdir,
-        targetSubdirOverride: metaOverride?.targetSubdirOverride ?? null,
-        isFramework: metaOverride?.isFramework,
-        sizeBytes,
-        installedAt: now,
-        updatedAt: now,
-      };
-
-      const list = this.state.modsByGame[gameId] ?? [];
-      const existingIdx = list.findIndex(
-        (m) =>
-          (mod.sourceId && m.sourceId === mod.sourceId) ||
-          (mod.fullName && m.fullName?.toLowerCase() === mod.fullName.toLowerCase() && mod.source === m.source)
-      );
-
-      if (existingIdx >= 0) {
-        const old = list[existingIdx];
-        // Preserve custom target directory when upgrading an existing mod!
-        if (mod.targetSubdirOverride === null && old.targetSubdirOverride !== undefined) {
-          mod.targetSubdirOverride = old.targetSubdirOverride;
-        }
-        const oldDir = this.getModStagingDir(gameId, old.id);
-        if (fs.existsSync(oldDir)) {
-          fs.rmSync(oldDir, { recursive: true, force: true });
-        }
-        list.splice(existingIdx, 1, mod);
-        for (const p of game.profiles) {
-          p.enabledModIds = p.enabledModIds.map((id) => (id === old.id ? mod.id : id));
-          p.loadOrder = p.loadOrder.map((id) => (id === old.id ? mod.id : id));
-        }
-      } else {
-        list.push(mod);
-        const active = this.getActiveProfile(game);
-        if (!active.enabledModIds.includes(mod.id)) {
-          active.enabledModIds.push(mod.id);
-        }
-        if (!active.loadOrder.includes(mod.id)) {
-          active.loadOrder.push(mod.id);
-        }
-        active.updatedAt = now;
-      }
-
-      this.state.modsByGame[gameId] = list;
-      game.hasPendingChanges = true;
-      this.addLog('success', `已安装 Mod：${mod.name} v${mod.version}`, `包含 ${files.length} 个文件`);
-
-      if (this.state.settings.autoDeployOnInstall && game.installPath && fs.existsSync(game.installPath)) {
-        await this.deployGame(gameId);
-      } else {
-        this.emitState();
-      }
-
-      return mod;
     } catch (err) {
       if (fs.existsSync(modStagingRoot)) {
         fs.rmSync(modStagingRoot, { recursive: true, force: true });
       }
       throw err;
+    }
+  }
+
+  private applyFomodMappings(
+    fomodRootDir: string,
+    assembledDir: string,
+    mappings: FomodFileMapping[]
+  ): void {
+    const resolveCaseInsensitive = (base: string, rel: string): string | null => {
+      const parts = rel.split('/').filter(Boolean);
+      let cur = base;
+      for (const part of parts) {
+        const direct = path.join(cur, part);
+        if (fs.existsSync(direct)) {
+          cur = direct;
+          continue;
+        }
+        if (!fs.existsSync(cur) || !fs.statSync(cur).isDirectory()) return null;
+        const match = fs.readdirSync(cur).find((e) => e.toLowerCase() === part.toLowerCase());
+        if (!match) return null;
+        cur = path.join(cur, match);
+      }
+      return cur;
+    };
+
+    for (const m of mappings) {
+      const absSrc = resolveCaseInsensitive(fomodRootDir, m.source);
+      if (!absSrc || !fs.existsSync(absSrc)) continue;
+      const destRel = cleanSubdir(m.destination);
+      const target = destRel ? path.join(assembledDir, destRel) : assembledDir;
+      const st = fs.statSync(absSrc);
+      if (st.isDirectory()) {
+        copyDirRecursive(absSrc, target);
+      } else {
+        const finalFile =
+          destRel && path.extname(destRel)
+            ? path.join(assembledDir, destRel)
+            : path.join(target, path.basename(absSrc));
+        fs.mkdirSync(path.dirname(finalFile), { recursive: true });
+        fs.copyFileSync(absSrc, finalFile);
+      }
+    }
+  }
+
+  async resolvePendingModInstall(
+    pendingId: string,
+    decision: { mode: 'apply-options' | 'force-direct'; selectedOptionIds?: string[] }
+  ): Promise<InstalledMod> {
+    const ctx = this.pendingInstalls.get(pendingId);
+    if (!ctx) {
+      throw new Error('该待安装任务已过期或已完成。');
+    }
+    this.pendingInstalls.delete(pendingId);
+    const game = this.getGameOrThrow(ctx.gameId);
+
+    try {
+      if (decision.mode === 'force-direct') {
+        return await this.finalizeNormalizedMod(
+          game,
+          ctx.modId,
+          ctx.modStagingRoot,
+          ctx.rawExtractDir,
+          ctx.filesDir,
+          ctx.baseName,
+          ctx.metaOverride,
+          ctx.cleanupArchivePath
+        );
+      }
+
+      const selectedSet = new Set(decision.selectedOptionIds ?? []);
+      const assembledDir = path.join(ctx.modStagingRoot, '_assembled');
+      fs.mkdirSync(assembledDir, { recursive: true });
+
+      if (ctx.inspection.kind === 'fomod' && ctx.inspection.fomodRootDir) {
+        if (ctx.inspection.fomodRequiredFiles?.length) {
+          this.applyFomodMappings(
+            ctx.inspection.fomodRootDir,
+            assembledDir,
+            ctx.inspection.fomodRequiredFiles
+          );
+        }
+        for (const group of ctx.inspection.groups ?? []) {
+          for (const opt of group.options) {
+            if (selectedSet.has(opt.id) && opt.fomodFiles?.length) {
+              this.applyFomodMappings(ctx.inspection.fomodRootDir, assembledDir, opt.fomodFiles);
+            }
+          }
+        }
+      } else if (ctx.inspection.kind === 'variants') {
+        // Locate unwrapped work dir matching where top-level variant dirs live
+        let workDir = ctx.rawExtractDir;
+        for (let d = 0; d < 3; d++) {
+          const entries = fs
+            .readdirSync(workDir, { withFileTypes: true })
+            .filter((e) => e.name !== '__MACOSX');
+          if (entries.length === 1 && entries[0].isDirectory()) {
+            workDir = path.join(workDir, entries[0].name);
+          } else {
+            break;
+          }
+        }
+        for (const group of ctx.inspection.groups ?? []) {
+          for (const opt of group.options) {
+            if (selectedSet.has(opt.id) && opt.variantDir) {
+              const srcVariant = path.join(workDir, opt.variantDir);
+              if (fs.existsSync(srcVariant)) {
+                copyDirRecursive(srcVariant, assembledDir);
+              }
+            }
+          }
+        }
+      }
+
+      if (walkFiles(assembledDir).length === 0) {
+        throw new Error('未选择包含有效文件的选项分支，请至少勾选一个选项。');
+      }
+
+      return await this.finalizeNormalizedMod(
+        game,
+        ctx.modId,
+        ctx.modStagingRoot,
+        assembledDir,
+        ctx.filesDir,
+        ctx.baseName,
+        ctx.metaOverride,
+        ctx.cleanupArchivePath
+      );
+    } catch (err) {
+      if (fs.existsSync(ctx.modStagingRoot)) {
+        fs.rmSync(ctx.modStagingRoot, { recursive: true, force: true });
+      }
+      throw err;
+    }
+  }
+
+  launchPendingInstaller(pendingId: string): { launched: boolean; installerPath: string } {
+    const ctx = this.pendingInstalls.get(pendingId);
+    if (!ctx?.prompt.installerPath || !fs.existsSync(ctx.prompt.installerPath)) {
+      throw new Error('未找到对应的官方安装程序文件。');
+    }
+    const installerPath = ctx.prompt.installerPath;
+    const cwd = path.dirname(installerPath);
+    const isBat = /\.(bat|cmd)$/i.test(installerPath);
+
+    if (isBat) {
+      const child = spawn('cmd.exe', ['/c', 'start', '""', installerPath], {
+        cwd,
+        detached: true,
+        stdio: 'ignore',
+        windowsVerbatimArguments: false,
+      });
+      child.unref();
+    } else {
+      const child = spawn(installerPath, [], {
+        cwd,
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+    }
+
+    if (this.state.settings.autoDeleteDownloadedArchive !== false) {
+      this.safeCleanupArchive(ctx.cleanupArchivePath);
+    }
+    this.addLog('success', `已启动官方安装程序：${ctx.prompt.installerName}`, installerPath);
+    this.emitState();
+    return { launched: true, installerPath };
+  }
+
+  cancelPendingModInstall(pendingId: string): void {
+    const ctx = this.pendingInstalls.get(pendingId);
+    if (!ctx) return;
+    this.pendingInstalls.delete(pendingId);
+    if (ctx.prompt.kind !== 'installer' && fs.existsSync(ctx.modStagingRoot)) {
+      fs.rmSync(ctx.modStagingRoot, { recursive: true, force: true });
+    }
+    if (this.state.settings.autoDeleteDownloadedArchive !== false) {
+      this.safeCleanupArchive(ctx.cleanupArchivePath);
     }
   }
 
@@ -1558,7 +2005,7 @@ export class ModEngine {
     return true;
   }
 
-  async retryDownloadTask(taskId: string): Promise<InstalledMod> {
+  async retryDownloadTask(taskId: string): Promise<InstalledMod | null> {
     const job = this.retryJobs.get(taskId);
     if (!job) {
       throw new Error('该下载任务已不可重试，请从在线模组库重新发起下载。');
@@ -1579,7 +2026,7 @@ export class ModEngine {
       mirrors?: DownloadMirror[];
       reuseTaskId?: string;
     } = {}
-  ): Promise<InstalledMod> {
+  ): Promise<InstalledMod | null> {
     const game = this.getGameOrThrow(gameId);
 
     const selectedVersion = options.versionNumber
@@ -1653,7 +2100,9 @@ export class ModEngine {
       }
 
       const dlCacheDir = path.join(this.userDataDir, 'downloads');
-      const safeFile = `${sanitizeSegment(item.fullName || modName)}_${sanitizeSegment(versionNum)}.zip`;
+      const urlExtMatch = (downloadUrl.split('?')[0] || '').match(/\.(zip|7z|rar|tar\.gz|tgz)$/i);
+      const archiveExt = urlExtMatch ? `.${urlExtMatch[1].toLowerCase()}` : '.zip';
+      const safeFile = `${sanitizeSegment(item.fullName || modName)}_${sanitizeSegment(versionNum)}${archiveExt}`;
       const destZip = path.join(dlCacheDir, safeFile);
 
       const dlResult = await downloadFileAccelerated({
@@ -1694,32 +2143,51 @@ export class ModEngine {
       task.status = 'extracting';
       task.progress = 100;
       task.speedBytesPerSec = 0;
-      task.message = '正在智能解析目录结构并入库...';
+      task.message = '正在流式解压并智能识别目录结构...';
       this.emitTask(task);
 
       const isBepInExPack = /bepinexpack/i.test(item.fullName || item.name);
-      const installed = await this.installLocalMod(gameId, destZip, {
-        name: modName,
-        fullName: item.fullName,
-        version: versionNum,
-        author: item.author,
-        description: item.description || item.summary,
-        source: item.source,
-        sourceId: item.id,
-        sourceUrl: item.packageUrl,
-        nexusModId: item.nexusModId,
-        nexusDomain: item.nexusDomain,
-        iconUrl: item.iconUrl,
-        categories: item.categories,
-        dependencies: deps,
-        targetSubdirOverride:
-          options.forceTargetSubdir !== undefined
-            ? options.forceTargetSubdir
-            : isBepInExPack
-              ? ''
-              : undefined,
-        isFramework: options.isFramework ?? isBepInExPack,
-      });
+      const installed = await this.installLocalMod(
+        gameId,
+        destZip,
+        {
+          name: modName,
+          fullName: item.fullName,
+          version: versionNum,
+          author: item.author,
+          description: item.description || item.summary,
+          source: item.source,
+          sourceId: item.id,
+          sourceUrl: item.packageUrl,
+          nexusModId: item.nexusModId,
+          nexusDomain: item.nexusDomain,
+          iconUrl: item.iconUrl,
+          categories: item.categories,
+          dependencies: deps,
+          targetSubdirOverride:
+            options.forceTargetSubdir !== undefined
+              ? options.forceTargetSubdir
+              : isBepInExPack
+                ? ''
+                : undefined,
+          isFramework: options.isFramework ?? isBepInExPack,
+        },
+        {
+          cleanupArchivePath: destZip,
+        }
+      );
+
+      if (!installed) {
+        this.retryJobs.delete(taskId);
+        task.status = 'completed';
+        task.progress = 100;
+        task.canRetry = false;
+        task.error = undefined;
+        task.errorHint = undefined;
+        task.message = '已下载解压 · 请在弹窗中确认安装选项或运行官方安装向导';
+        this.emitTask(task);
+        return null;
+      }
 
       if (
         options.installDependencies &&
@@ -1811,7 +2279,11 @@ export class ModEngine {
     }
   }
 
-  async installDirectUrl(gameId: string, url: string, customName?: string): Promise<InstalledMod> {
+  async installDirectUrl(
+    gameId: string,
+    url: string,
+    customName?: string
+  ): Promise<InstalledMod | null> {
     const trimmed = url.trim();
     if (trimmed.toLowerCase().startsWith('nxm://')) {
       return this.installFromNxmUrl(trimmed, gameId);
@@ -1896,26 +2368,56 @@ export class ModEngine {
     this.emitState();
   }
 
-  removeMod(gameId: string, modId: string): void {
+  async removeMod(gameId: string, modId: string): Promise<{ removedNames: string[]; syncedGameDir: boolean }> {
+    return this.removeModsBatch(gameId, [modId]);
+  }
+
+  async removeModsBatch(
+    gameId: string,
+    modIds: string[]
+  ): Promise<{ removedNames: string[]; syncedGameDir: boolean }> {
     const game = this.getGameOrThrow(gameId);
+    const idSet = new Set(modIds);
     const mods = this.state.modsByGame[gameId] ?? [];
-    const target = mods.find((m) => m.id === modId);
-    if (!target) return;
+    const targets = mods.filter((m) => idSet.has(m.id));
+    if (targets.length === 0) {
+      return { removedNames: [], syncedGameDir: false };
+    }
 
-    this.state.modsByGame[gameId] = mods.filter((m) => m.id !== modId);
+    this.state.modsByGame[gameId] = mods.filter((m) => !idSet.has(m.id));
     for (const p of game.profiles) {
-      p.enabledModIds = p.enabledModIds.filter((id) => id !== modId);
-      p.loadOrder = p.loadOrder.filter((id) => id !== modId);
+      p.enabledModIds = p.enabledModIds.filter((id) => !idSet.has(id));
+      p.loadOrder = p.loadOrder.filter((id) => !idSet.has(id));
     }
 
-    const stagingDir = this.getModStagingDir(gameId, modId);
-    if (fs.existsSync(stagingDir)) {
-      fs.rmSync(stagingDir, { recursive: true, force: true });
+    for (const target of targets) {
+      const stagingDir = this.getModStagingDir(gameId, target.id);
+      if (fs.existsSync(stagingDir)) {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      }
     }
 
+    const removedNames = targets.map((t) => t.name);
     game.hasPendingChanges = true;
-    this.addLog('warn', `已卸载 Mod：${target.name}`);
-    this.emitState();
+    this.addLog(
+      'warn',
+      targets.length === 1
+        ? `已一键卸载 Mod：${removedNames[0]}`
+        : `已批量卸载 ${targets.length} 个 Mod`,
+      removedNames.join('、')
+    );
+
+    // Immediately clean deployed files from the game directory & restore vanilla backups!
+    let syncedGameDir = false;
+    const hadDeployed = (this.state.deployedByGame[gameId]?.length ?? 0) > 0;
+    if (game.installPath && fs.existsSync(game.installPath) && hadDeployed) {
+      await this.deployGame(gameId);
+      syncedGameDir = true;
+    } else {
+      this.emitState();
+    }
+
+    return { removedNames, syncedGameDir };
   }
 
   // ==================== Safe Non-Destructive Deploy & Purge ====================
