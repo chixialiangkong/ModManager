@@ -133,7 +133,11 @@ export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({
                 <div
                   key={task.id}
                   className={`rounded-2xl bg-white border p-3.5 space-y-2.5 ${
-                    task.status === 'error' ? 'border-[#FECDD3]' : 'border-[#EAECEF]'
+                    task.status === 'error'
+                      ? 'border-[#FECDD3]'
+                      : task.status === 'waiting-browser'
+                        ? 'border-[#FDE68A]'
+                        : 'border-[#EAECEF]'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
@@ -174,6 +178,9 @@ export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({
                       {active && <Loader2 className="w-4 h-4 text-[#2563EB] animate-spin shrink-0" />}
                       {task.status === 'completed' && (
                         <CheckCircle2 className="w-4 h-4 text-[#059669] shrink-0" />
+                      )}
+                      {task.status === 'waiting-browser' && (
+                        <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0" />
                       )}
                       {task.status === 'error' && (
                         <XCircle className="w-4 h-4 text-[#E11D48] shrink-0" />
@@ -226,8 +233,38 @@ export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({
                       </div>
                     ))}
 
-                  {/* Full multi-line error detail card when a download/install fails */}
-                  {task.status === 'error' ? (
+                  {/* Amber warning notice card when waiting for browser Slow Download click */}
+                  {task.status === 'waiting-browser' ? (
+                    <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] p-3 space-y-2">
+                      <div className="flex items-start gap-2 text-[12px] text-[#92400E] font-semibold leading-snug break-words">
+                        <AlertTriangle className="w-3.5 h-3.5 text-[#D97706] shrink-0 mt-0.5" />
+                        <span className="break-words">
+                          {task.message || '请在浏览器官方下载页点击 “Slow Download”'}
+                        </span>
+                      </div>
+                      {task.errorHint && (
+                        <p className="text-[11.5px] text-[#B45309] leading-relaxed break-words">
+                          {task.errorHint}
+                        </p>
+                      )}
+                      {task.fallbackUrl && (
+                        <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenNexusWindow
+                                ? onOpenNexusWindow(task.fallbackUrl!, task.modName)
+                                : onOpenExternal?.(task.fallbackUrl!)
+                            }
+                            className="btn-tactile h-7 px-3 rounded-full bg-[#D97706] hover:bg-[#B45309] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>重新打开下载页</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ) : task.status === 'error' ? (
                     <div className="rounded-xl bg-[#FFF1F2] border border-[#FECDD3] p-3 space-y-2">
                       <div className="flex items-start gap-2 text-[12px] text-[#9F1239] font-semibold leading-snug break-words">
                         <AlertTriangle className="w-3.5 h-3.5 text-[#E11D48] shrink-0 mt-0.5" />

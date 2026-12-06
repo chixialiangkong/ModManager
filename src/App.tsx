@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Toaster, toast } from 'sonner';
 import { Upload } from 'lucide-react';
 import type {
@@ -61,6 +61,7 @@ export const App: React.FC = () => {
   const [pendingInstallPrompt, setPendingInstallPrompt] = useState<PendingModInstallPrompt | null>(
     null
   );
+  const shownSlowDownloadTipRef = useRef(false);
 
   const refreshState = useCallback(async () => {
     const state = await starApi.getState();
@@ -487,9 +488,13 @@ export const App: React.FC = () => {
     options?: { versionNumber?: string; fileId?: number; installDependencies?: boolean }
   ) => {
     if (!activeGame) return;
-    toast.info(`开始下载并一键安装：${item.name}`);
+    const loadingToastId =
+      item.source === 'nexus'
+        ? toast.loading(`正在连接 Nexus 获取下载信息：${item.name}`)
+        : toast.info(`开始下载并一键安装：${item.name}`);
     try {
       const mod = await starApi.installOnlineMod(activeGame.id, item, options);
+      toast.dismiss(loadingToastId);
       await refreshState();
       await refreshFrameworks(activeGame.id);
       if (mod) {
@@ -502,6 +507,7 @@ export const App: React.FC = () => {
         });
       }
     } catch (err) {
+      toast.dismiss(loadingToastId);
       const rawMsg = err instanceof Error ? err.message : String(err);
       const cleanMsg = cleanErrorMessage(err);
       if (rawMsg.includes('NEXUS_MISSING_API_KEY')) {
@@ -521,15 +527,19 @@ export const App: React.FC = () => {
           ? `${item.packageUrl}?tab=files&file_id=${fid}&nmm=1`
           : `${item.packageUrl}?tab=files`;
         void starApi.openNexusDownloadWindow(filesUrl, item.name);
-        toast.info(`已在系统浏览器打开 Nexus 官方下载页：${item.name}`, {
-          description:
-            '在 Chrome / Edge 中点击 “Slow Download” 后，会自动通过 nxm:// 唤起 Star_Modmanager 并启动内置 8 线程 + CDN 优选下载！',
-          action: {
-            label: '重新打开下载页',
-            onClick: () => starApi.openNexusDownloadWindow(filesUrl, item.name),
-          },
-          duration: 12000,
-        });
+        // Only show the amber warning reminder on the FIRST click after opening the app!
+        if (!shownSlowDownloadTipRef.current) {
+          shownSlowDownloadTipRef.current = true;
+          toast.warning('请在打开的网页中点击 “Slow Download”', {
+            description:
+              '点击后将自动唤起 Star_Modmanager 并走内置多线程高速下载（本次打开软件后续下载将直接跳转，不再重复提醒）。',
+            action: {
+              label: '重新打开',
+              onClick: () => starApi.openNexusDownloadWindow(filesUrl, item.name),
+            },
+            duration: 9000,
+          });
+        }
       } else {
         toast.error(`下载/安装失败：${item.name}`, {
           description: cleanMsg,

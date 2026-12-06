@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   Download,
   Minus,
   Square,
@@ -41,6 +42,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
     (t) => t.status === 'downloading' || t.status === 'extracting' || t.status === 'deploying'
   );
   const failedDownloads = tasks.filter((t) => t.status === 'error');
+  const waitingDownloads = tasks.filter((t) => t.status === 'waiting-browser');
 
   useEffect(() => {
     if (!inElectron) return;
@@ -90,18 +92,24 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           title={
             failedDownloads.length > 0
               ? `下载队列（有 ${failedDownloads.length} 个任务出错，点击查看详情或续传）`
-              : '下载队列'
+              : waitingDownloads.length > 0
+                ? '请在已打开的浏览器页面点击 Slow Download 继续下载'
+                : '下载队列'
           }
           className={`btn-tactile h-7 px-2.5 rounded-full text-[12px] font-medium flex items-center gap-1.5 cursor-pointer border ${
             activeDownloads.length > 0
               ? 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]'
               : failedDownloads.length > 0
                 ? 'bg-[#FFF1F2] border-[#FECDD3] text-[#E11D48] hover:bg-[#FFE4E6]'
-                : 'bg-white border-[#E5E7EB] text-[#3F3F46] hover:bg-[#F4F4F5] hover:text-[#0D0D0D]'
+                : waitingDownloads.length > 0
+                  ? 'bg-[#FFFBEB] border-[#FDE68A] text-[#B45309] hover:bg-[#FEF3C7]'
+                  : 'bg-white border-[#E5E7EB] text-[#3F3F46] hover:bg-[#F4F4F5] hover:text-[#0D0D0D]'
           }`}
         >
           {activeDownloads.length === 0 && failedDownloads.length > 0 ? (
             <AlertCircle className="w-3.5 h-3.5" />
+          ) : activeDownloads.length === 0 && waitingDownloads.length > 0 ? (
+            <AlertTriangle className="w-3.5 h-3.5 text-[#D97706]" />
           ) : (
             <Download className={`w-3.5 h-3.5 ${activeDownloads.length > 0 ? 'animate-pulse' : ''}`} />
           )}
@@ -111,6 +119,11 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           {activeDownloads.length === 0 && failedDownloads.length > 0 && (
             <span className="tabular-nums font-semibold">{failedDownloads.length} 失败</span>
           )}
+          {activeDownloads.length === 0 &&
+            failedDownloads.length === 0 &&
+            waitingDownloads.length > 0 && (
+              <span className="font-semibold">待点击</span>
+            )}
         </button>
 
         {inElectron && (

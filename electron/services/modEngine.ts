@@ -1219,9 +1219,18 @@ export class ModEngine {
       nexusDomain: gameDomain,
     };
 
+    // Reuse any earlier 'waiting-browser' placeholder task for this same mod so the queue stays clean
+    const existingWaiting = Array.from(this.tasks.values()).find(
+      (t) =>
+        t.status === 'waiting-browser' &&
+        t.gameId === targetGame.id &&
+        t.modName.toLowerCase() === resolved.modName.toLowerCase()
+    );
+
     return this.installOnlineMod(targetGame.id, syntheticItem, {
       installDependencies: false,
       mirrors: resolved.mirrors,
+      reuseTaskId: existingWaiting?.id,
     });
   }
 
@@ -2246,6 +2255,22 @@ export class ModEngine {
           : item.packageUrl;
       const errInfo = buildDownloadErrorInfo(rawErr, nexusFilesUrl);
 
+      if (errInfo.errorKind === 'nexus-free-nxm') {
+        task.status = 'waiting-browser';
+        task.speedBytesPerSec = 0;
+        task.error = undefined;
+        task.errorKind = 'nexus-free-nxm';
+        task.fallbackUrl = errInfo.fallbackUrl;
+        task.canRetry = false;
+        task.message = '已在浏览器打开官方下载页，请点击 “Slow Download”';
+        task.errorHint =
+          '在打开的浏览器页面中点击 Slow Download 后，将自动唤起 Star_Modmanager 并走内置 8 线程高速下载安装。';
+        this.emitTask(task);
+        this.addLog('info', `等待浏览器触发 Slow Download：${modName}`);
+        this.emitState();
+        throw err;
+      }
+
       task.status = 'error';
       task.speedBytesPerSec = 0;
       task.error = errInfo.error;
@@ -2255,11 +2280,8 @@ export class ModEngine {
       task.message =
         errInfo.errorKind === 'missing-nexus-key'
           ? '请先配置 Nexus Personal API Key'
-          : errInfo.errorKind === 'nexus-free-nxm'
-            ? '请在浏览器官方下载页点击 Slow Download'
-            : '下载/安装出错（可断点续传）';
-      task.canRetry =
-        errInfo.errorKind !== 'missing-nexus-key' && errInfo.errorKind !== 'nexus-free-nxm';
+          : '下载/安装出错（可断点续传）';
+      task.canRetry = errInfo.errorKind !== 'missing-nexus-key';
       if (task.canRetry) {
         // Preserve retry job referencing the SAME taskId & destination path so .starpart + .starmeta.json resume seamlessly!
         this.retryJobs.set(taskId, () =>

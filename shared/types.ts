@@ -266,7 +266,14 @@ export interface DownloadTask {
   modName: string;
   version: string;
   source: ModSourceType;
-  status: 'queued' | 'downloading' | 'extracting' | 'deploying' | 'completed' | 'error';
+  status:
+    | 'queued'
+    | 'downloading'
+    | 'extracting'
+    | 'deploying'
+    | 'waiting-browser'
+    | 'completed'
+    | 'error';
   progress: number; // 0-100
   downloadedBytes: number;
   totalBytes: number;
