@@ -1,0 +1,304 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #ffffff;
+  --bg-rail: #f7f7f8;
+  --bg-subtle: #f4f4f5;
+  --bg-hover: #eceef1;
+  --bg-surface: #ffffff;
+
+  --border-subtle: #eaecef;
+  --border-strong: #d4d7dd;
+
+  --text-primary: #0d0d0d;
+  --text-secondary: #52525b;
+  --text-muted: #8b8d98;
+
+  --accent-primary: #0d0d0d;
+  --accent-primary-hover: #27272a;
+  --accent-primary-ink: #ffffff;
+
+  --semantic-success: #059669;
+  --semantic-warning: #d97706;
+  --semantic-danger: #e11d48;
+  --semantic-info: #2563eb;
+
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: 'Manrope', 'Segoe UI Variable', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::selection {
+    background-color: rgba(13, 13, 13, 0.12);
+    color: #0d0d0d;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    outline: none;
+  }
+
+  select {
+    appearance: none;
+    -webkit-appearance: none;
+    -moz-appearance: none;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid rgba(13, 13, 13, 0.45);
+    outline-offset: 2px;
+  }
+}
+
+.font-mono-data {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom Windows frameless drag regions */
+.app-drag {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Tactile press feedback (Emil Kowalski design engineering) */
+.btn-tactile {
+  transition:
+    transform 150ms var(--ease-out),
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    box-shadow 150ms ease,
+    opacity 150ms ease;
+}
+
+.btn-tactile:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Whisper-soft GPT-style frosted glass pills over poster art */
+.poster-glass-pill {
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  color: #18181b;
+}
+
+/* Drawer & Modal entry motion (never scale(0)) */
+@keyframes panelPopIn {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes drawerSlideIn {
+  from {
+    opacity: 0;
+    transform: translateX(24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-panel-pop {
+  animation: panelPopIn 180ms var(--ease-out) forwards;
+}
+
+.animate-drawer-in {
+  animation: drawerSlideIn 210ms var(--ease-out) forwards;
+}
+
+.animate-fade-in {
+  animation: fadeIn 160ms ease forwards;
+}
+
+/* Minimal airy light scrollbars matching GPT desktop */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(13, 13, 13, 0.14);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(13, 13, 13, 0.28);
+}
+
+/* Muse-style animated SVG stroke-draw & kinetic line micro-interactions */
+@keyframes museStrokeTrace {
+  0% {
+    stroke-dashoffset: 64;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+.muse-icon-btn .muse-trace {
+  stroke-dasharray: 64;
+  stroke-dashoffset: 0;
+  transition: transform 620ms cubic-bezier(0.22, 1, 0.36, 1), opacity 320ms ease;
+}
+
+.muse-icon-btn:hover .muse-trace {
+  animation: museStrokeTrace 1050ms cubic-bezier(0.32, 0.08, 0.24, 1) forwards;
+}
+
+.muse-icon-btn .muse-needle {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform 680ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.muse-icon-btn:hover .muse-needle {
+  transform: rotate(45deg);
+}
+
+.muse-icon-btn .muse-layer-top {
+  transition: transform 580ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.muse-icon-btn:hover .muse-layer-top {
+  transform: translateY(-2px);
+}
+
+.muse-icon-btn .muse-layer-bottom {
+  transition: transform 580ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.muse-icon-btn:hover .muse-layer-bottom {
+  transform: translateY(2px);
+}
+
+.muse-icon-btn .muse-knob-left {
+  transition: transform 640ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.muse-icon-btn:hover .muse-knob-left {
+  transform: translateX(3.5px);
+}
+
+.muse-icon-btn .muse-knob-right {
+  transition: transform 640ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.muse-icon-btn:hover .muse-knob-right {
+  transform: translateX(-3.5px);
+}
+
+/* Muse animated bottom underline sweep on icon buttons */
+.muse-icon-btn .muse-line-bar {
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition:
+    transform 540ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 320ms ease;
+  opacity: 0;
+}
+
+.muse-icon-btn:hover .muse-line-bar,
+.muse-icon-btn[data-active='true'] .muse-line-bar {
+  transform: scaleX(1);
+  opacity: 1;
+}
+
+/* Left-to-right spring-launch floating tooltip */
+.muse-tooltip {
+  opacity: 0;
+  pointer-events: none;
+  transform: translate3d(-28px, -50%, 0) scaleX(0.88) scaleY(0.96);
+  transform-origin: left center;
+  will-change: transform, opacity;
+  transition:
+    opacity 160ms ease-in,
+    transform 220ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+.muse-icon-btn:hover ~ .muse-tooltip,
+.muse-icon-btn:focus-visible ~ .muse-tooltip {
+  opacity: 1;
+  transform: translate3d(0, -50%, 0) scaleX(1) scaleY(1);
+  transition:
+    opacity 180ms ease-out,
+    transform 420ms cubic-bezier(0.22, 1.32, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-panel-pop,
+  .animate-drawer-in,
+  .animate-fade-in {
+    animation: fadeIn 120ms ease forwards;
+  }
+
+  .muse-icon-btn:hover .muse-trace {
+    animation: none;
+  }
+
+  .muse-icon-btn:hover .muse-needle,
+  .muse-icon-btn:hover .muse-layer-top,
+  .muse-icon-btn:hover .muse-layer-bottom,
+  .muse-icon-btn:hover .muse-knob-left,
+  .muse-icon-btn:hover .muse-knob-right {
+    transform: none;
+  }
+
+  .muse-tooltip,
+  .muse-icon-btn:hover ~ .muse-tooltip,
+  .muse-icon-btn:focus-visible ~ .muse-tooltip {
+    transform: translate3d(0, -50%, 0);
+    transition: opacity 140ms ease;
+  }
+
+  .btn-tactile:active:not(:disabled) {
+    transform: none;
+  }
+}

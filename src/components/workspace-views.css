@@ -1,0 +1,90 @@
+.workspace-page {
+  --workspace-gutter: clamp(18px, 2vw, 26px);
+  container: workspace / inline-size;
+  min-width: 0;
+  min-height: 0;
+}
+
+.workspace-body {
+  padding: 18px var(--workspace-gutter) 26px;
+}
+
+.workspace-title {
+  color: var(--text-primary);
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: -0.025em;
+}
+
+.workspace-toolbar {
+  padding: 16px var(--workspace-gutter) 13px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.workspace-switcher {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+  max-width: 100%;
+  padding: 3px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--bg-surface);
+}
+
+.workspace-switcher button {
+  white-space: nowrap;
+}
+
+.workspace-select {
+  appearance: auto;
+  color-scheme: dark;
+  text-overflow: ellipsis;
+}
+
+.workspace-page input::placeholder,
+.workspace-page textarea::placeholder {
+  color: #919db0;
+}
+
+.profiles-grid,
+.catalog-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 255px), 1fr));
+  gap: 14px;
+}
+
+.conflict-columns {
+  display: grid;
+  grid-template-columns: minmax(250px, 5fr) minmax(0, 7fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.catalog-inspector {
+  width: clamp(318px, 27vw, 385px);
+}
+
+.catalog-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+
+@container workspace (max-width: 650px) {
+  .conflict-columns {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 1100px) {
+  .catalog-inspector {
+    position: absolute;
+    inset: 0 0 0 auto;
+    box-shadow: -16px 8px 30px rgb(0 0 0 / 28%);
+  }
+}

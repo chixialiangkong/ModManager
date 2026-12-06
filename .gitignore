@@ -1,0 +1,12 @@
+node_modules/
+dist/
+dist-electron/
+release/
+.star-dev-data/
+.impeccable/review/
+.env
+.env.*
+*.log
+*.tsbuildinfo
+.DS_Store
+Thumbs.db

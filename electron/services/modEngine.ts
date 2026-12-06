@@ -1,0 +1,2534 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import AdmZip from 'adm-zip';
+import type {
+  ActivityLogEntry,
+  AppSettings,
+  AppStatePayload,
+  BisectSession,
+  CrashLogAnalysis,
+  DeployMethod,
+  DeployResult,
+  DeployedFileRecord,
+  DetectedGameItem,
+  DiscoveredCrashLog,
+  DownloadMirror,
+  DownloadTask,
+  EnginePreset,
+  FrameworkStatusItem,
+  GameConfig,
+  GameProfile,
+  InstalledMod,
+  ModUpdateInfo,
+  OnlineModItem,
+  PosterSearchResult,
+  PreflightReport,
+  ProcessCrashAlert,
+} from '../../shared/types';
+import { ENGINE_PRESETS } from '../../shared/types';
+import {
+  cleanSubdir,
+  compareVersions,
+  computeDependencyIssues,
+  resolveModFileTargetPath,
+} from '../../shared/conflicts';
+import { OnlineSourcesService } from './onlineSources';
+import { TranslatorService } from './translator';
+import {
+  analyzeCrashLogContent,
+  decodeProcessExitCode,
+  discoverCrashLogsForGame,
+  runLaunchPreflight,
+} from './crashDiagnostics';
+import {
+  findSteamExecutable,
+  getSteamHeaderUrl,
+  getSteamHeroUrl,
+  inspectCustomGameFolder,
+  matchKnownGame,
+  readLocalImageAsDataUrl,
+  scanInstalledPCGames,
+  searchOfficialGamePosters,
+} from './gameScanner';
+import { setCloudflarePreferredConfig, setDohConfig } from './httpClient';
+import {
+  downloadFileAccelerated,
+  testAcceleratedDownloadEngine,
+} from './chunkedDownloader';
+import {
+  generateCloudflareHostsText,
+  runCloudflareSpeedTest,
+  testNexusViaCloudflareIp,
+} from './cloudflareOptimizer';
+import { testDohProvider } from './dohResolver';
+
+interface PersistedState {
+  games: GameConfig[];
+  modsByGame: Record<string, InstalledMod[]>;
+  deployedByGame: Record<string, DeployedFileRecord[]>;
+  bisectByGame?: Record<string, BisectSession>;
+  settings: AppSettings;
+  logs: ActivityLogEntry[];
+}
+
+export interface ModEngineHooks {
+  onDownloadUpdate?: (task: DownloadTask) => void;
+  onStateChange?: (state: AppStatePayload) => void;
+  onProcessCrash?: (alert: ProcessCrashAlert) => void;
+  onCfTestProgress?: (progress: import('../../shared/types').CloudflareTestProgress) => void;
+}
+
+function uid(prefix: string): string {
+  return `${prefix}_${crypto.randomBytes(5).toString('hex')}`;
+}
+
+function sanitizeSegment(name: string): string {
+  return name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/\s+/g, '_').slice(0, 64) || 'mod';
+}
+
+function walkFiles(dir: string, baseDir = dir): string[] {
+  const results: string[] = [];
+  if (!fs.existsSync(dir)) return results;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...walkFiles(full, baseDir));
+    } else if (entry.isFile()) {
+      results.push(path.relative(baseDir, full).replace(/\\/g, '/'));
+    }
+  }
+  return results;
+}
+
+function findSubdirMatching(rootDir: string, suffixLower: string, maxDepth = 4): string | null {
+  if (!rootDir || !fs.existsSync(rootDir)) return null;
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
+  while (queue.length > 0) {
+    const { dir, depth } = queue.shift()!;
+    const rel = path.relative(rootDir, dir).replace(/\\/g, '/').toLowerCase();
+    if (rel && (rel === suffixLower || rel.endsWith(`/${suffixLower}`))) {
+      return path.relative(rootDir, dir).replace(/\\/g, '/');
+    }
+    if (depth >= maxDepth) continue;
+    try {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          queue.push({ dir: path.join(dir, entry.name), depth: depth + 1 });
+        }
+      }
+    } catch {
+      // ignore permission errors
+    }
+  }
+  return null;
+}
+
+function findFileInTree(rootDir: string, fileNameLower: string, maxDepth = 4): string | null {
+  if (!rootDir || !fs.existsSync(rootDir)) return null;
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
+  while (queue.length > 0) {
+    const { dir, depth } = queue.shift()!;
+    try {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isFile() && entry.name.toLowerCase() === fileNameLower) {
+          return path.relative(rootDir, path.join(dir, entry.name)).replace(/\\/g, '/');
+        }
+        if (entry.isDirectory() && depth < maxDepth) {
+          queue.push({ dir: path.join(dir, entry.name), depth: depth + 1 });
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+function dirSizeBytes(dir: string): number {
+  let total = 0;
+  if (!fs.existsSync(dir)) return 0;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      total += dirSizeBytes(full);
+    } else if (entry.isFile()) {
+      total += fs.statSync(full).size;
+    }
+  }
+  return total;
+}
+
+function copyDirRecursive(src: string, dest: string): void {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const srcPath = path.join(src, entry.name);
+    const destPath = path.join(dest, entry.name);
+    if (entry.isDirectory()) {
+      copyDirRecursive(srcPath, destPath);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
+function removeEmptyParentDirs(startDir: string, stopAtDir: string): void {
+  let cur = path.resolve(startDir);
+  const stop = path.resolve(stopAtDir);
+  while (cur.length > stop.length && cur.toLowerCase().startsWith(stop.toLowerCase())) {
+    try {
+      if (fs.existsSync(cur) && fs.readdirSync(cur).length === 0) {
+        fs.rmdirSync(cur);
+      } else {
+        break;
+      }
+    } catch {
+      break;
+    }
+    cur = path.dirname(cur);
+  }
+}
+
+export class ModEngine {
+  private userDataDir: string;
+  private stateFile: string;
+  private state: PersistedState;
+  private isElectron: boolean;
+  public online: OnlineSourcesService;
+  public translator: TranslatorService;
+  private hooks: ModEngineHooks;
+  private tasks = new Map<string, DownloadTask>();
+  private activeDownloads = new Map<string, AbortController>();
+  private retryJobs = new Map<string, () => Promise<InstalledMod>>();
+
+  constructor(userDataDir: string, isElectron: boolean, hooks: ModEngineHooks = {}) {
+    this.userDataDir = userDataDir;
+    this.isElectron = isElectron;
+    this.hooks = hooks;
+    fs.mkdirSync(userDataDir, { recursive: true });
+    this.stateFile = path.join(userDataDir, 'star-modmanager-state.json');
+    this.translator = new TranslatorService(userDataDir);
+    this.online = new OnlineSourcesService(userDataDir, this.translator);
+    this.state = this.loadState();
+    fs.mkdirSync(this.state.settings.stagingRoot, { recursive: true });
+    setCloudflarePreferredConfig(
+      Boolean(this.state.settings.cfPreferredEnabled),
+      this.state.settings.cfPreferredIp || ''
+    );
+    setDohConfig(
+      Boolean(this.state.settings.dohEnabled),
+      this.state.settings.dohProvider || 'alidns',
+      this.state.settings.dohCustomUrl || ''
+    );
+  }
+
+  private createDefaultState(): PersistedState {
+    const now = new Date().toISOString();
+    const mkProfile = (id: string, name: string, desc: string): GameProfile => ({
+      id,
+      name,
+      description: desc,
+      enabledModIds: [],
+      loadOrder: [],
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const lethalProfile = mkProfile('prof_lc_default', '默认联机方案', '常规联机与体验增强 Mod 组合');
+    const valheimProfile = mkProfile('prof_vh_default', '北欧探险方案', '画质与便捷功能增强组合');
+    const starfieldProfile = mkProfile('prof_sf_default', '星海探索方案', '界面优化、飞船建造与材质增强');
+
+    return {
+      games: [
+        {
+          id: 'game_lethal_company',
+          name: 'Lethal Company',
+          subtitle: '致命公司 · Thunderstore 热门生态',
+          engine: 'bepinex',
+          installPath: '',
+          modSubdir: 'BepInEx/plugins',
+          executablePath: 'Lethal Company.exe',
+          steamAppId: '1966720',
+          coverImage: getSteamHeroUrl('1966720'),
+          thumbImage: getSteamHeaderUrl('1966720'),
+          accentTint: '#E07A5F',
+          deployMethod: 'hardlink',
+          thunderstoreCommunity: 'lethal-company',
+          nexusDomain: 'lethalcompany',
+          activeProfileId: lethalProfile.id,
+          profiles: [
+            lethalProfile,
+            mkProfile('prof_lc_vanilla', '原版纯净', '关闭所有 Mod 的纯净启动方案'),
+          ],
+          hasPendingChanges: false,
+        },
+        {
+          id: 'game_valheim',
+          name: 'Valheim',
+          subtitle: '英灵神殿 · 维京生存建造',
+          engine: 'bepinex',
+          installPath: '',
+          modSubdir: 'BepInEx/plugins',
+          executablePath: 'valheim.exe',
+          steamAppId: '892970',
+          coverImage: getSteamHeroUrl('892970'),
+          thumbImage: getSteamHeaderUrl('892970'),
+          accentTint: '#4DB6AC',
+          deployMethod: 'hardlink',
+          thunderstoreCommunity: 'valheim',
+          nexusDomain: 'valheim',
+          activeProfileId: valheimProfile.id,
+          profiles: [valheimProfile],
+          hasPendingChanges: false,
+        },
+        {
+          id: 'game_starfield',
+          name: 'Starfield',
+          subtitle: '星空 · Bethesda Data / Nexus 生态',
+          engine: 'bethesda',
+          installPath: '',
+          modSubdir: 'Data',
+          executablePath: 'Starfield.exe',
+          steamAppId: '1716740',
+          coverImage: getSteamHeroUrl('1716740'),
+          thumbImage: getSteamHeaderUrl('1716740'),
+          accentTint: '#F0B44C',
+          deployMethod: 'hardlink',
+          thunderstoreCommunity: '',
+          nexusDomain: 'starfield',
+          activeProfileId: starfieldProfile.id,
+          profiles: [starfieldProfile],
+          hasPendingChanges: false,
+        },
+      ],
+      modsByGame: {
+        game_lethal_company: [],
+        game_valheim: [],
+        game_starfield: [],
+      },
+      deployedByGame: {},
+      settings: {
+        stagingRoot: path.join(this.userDataDir, 'staging'),
+        defaultDeployMethod: 'hardlink',
+        autoDeployOnInstall: true,
+        nexusApiKey: '',
+        nxmProtocolRegistered: false,
+        customFeeds: [],
+        preferredView: 'list',
+        downloadMultiThreadEnabled: true,
+        downloadThreads: 8,
+        downloadCdnRaceEnabled: true,
+      },
+      logs: [
+        {
+          id: uid('log'),
+          timestamp: now,
+          level: 'info',
+          title: 'Star_Modmanager 已初始化',
+          detail: '支持 Thunderstore 免配置极速直连、Nexus Mods API / nxm://、框架一键部署与更新检查。',
+        },
+      ],
+    };
+  }
+
+  private loadState(): PersistedState {
+    if (fs.existsSync(this.stateFile)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(this.stateFile, 'utf-8')) as PersistedState;
+        if (parsed && Array.isArray(parsed.games) && parsed.settings) {
+          // Upgrade legacy generic placeholder covers (./covers/*.jpg) to real official game posters
+          let migrated = false;
+          for (const g of parsed.games) {
+            if (!g.coverImage || g.coverImage.startsWith('./covers/')) {
+              const known = matchKnownGame(g.name, g.steamAppId);
+              if (known) {
+                g.steamAppId = known.steamAppId;
+                g.coverImage = getSteamHeroUrl(known.steamAppId);
+                g.thumbImage = getSteamHeaderUrl(known.steamAppId);
+                migrated = true;
+              }
+            }
+          }
+          if (migrated) this.saveState(parsed);
+          return parsed;
+        }
+      } catch {
+        // Fallback to default
+      }
+    }
+    const fresh = this.createDefaultState();
+    this.saveState(fresh);
+    return fresh;
+  }
+
+  private saveState(target = this.state): void {
+    const tmp = `${this.stateFile}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(target, null, 2), 'utf-8');
+    fs.renameSync(tmp, this.stateFile);
+  }
+
+  private addLog(level: ActivityLogEntry['level'], title: string, detail?: string): void {
+    this.state.logs.unshift({
+      id: uid('log'),
+      timestamp: new Date().toISOString(),
+      level,
+      title,
+      detail,
+    });
+    if (this.state.logs.length > 100) {
+      this.state.logs.length = 100;
+    }
+  }
+
+  private emitState(): void {
+    this.saveState();
+    this.hooks.onStateChange?.(this.getState());
+  }
+
+  private emitTask(task: DownloadTask): void {
+    this.tasks.set(task.id, task);
+    this.hooks.onDownloadUpdate?.({ ...task });
+  }
+
+  getState(): AppStatePayload {
+    return {
+      games: this.state.games,
+      modsByGame: this.state.modsByGame,
+      deployedByGame: this.state.deployedByGame,
+      settings: this.state.settings,
+      logs: this.state.logs,
+      isElectron: this.isElectron,
+      appVersion: '1.0.0',
+    };
+  }
+
+  getTasks(): DownloadTask[] {
+    return Array.from(this.tasks.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  }
+
+  private getGameOrThrow(gameId: string): GameConfig {
+    const game = this.state.games.find((g) => g.id === gameId);
+    if (!game) throw new Error(`未找到游戏配置: ${gameId}`);
+    return game;
+  }
+
+  private getActiveProfile(game: GameConfig): GameProfile {
+    const found = game.profiles.find((p) => p.id === game.activeProfileId);
+    if (found) return found;
+    if (game.profiles[0]) {
+      game.activeProfileId = game.profiles[0].id;
+      return game.profiles[0];
+    }
+    const now = new Date().toISOString();
+    const created: GameProfile = {
+      id: uid('prof'),
+      name: '默认方案',
+      enabledModIds: [],
+      loadOrder: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    game.profiles.push(created);
+    game.activeProfileId = created.id;
+    return created;
+  }
+
+  private getModStagingDir(gameId: string, modId: string): string {
+    return path.join(this.state.settings.stagingRoot, gameId, modId);
+  }
+
+  private getBackupDir(gameId: string): string {
+    return path.join(this.state.settings.stagingRoot, '_backups', gameId);
+  }
+
+  // ==================== Game CRUD ====================
+
+  addGame(input: {
+    name: string;
+    subtitle?: string;
+    engine: EnginePreset;
+    installPath: string;
+    modSubdir?: string;
+    executablePath?: string;
+    coverImage?: string;
+    thumbImage?: string;
+    steamAppId?: string;
+    storeSource?: 'steam' | 'epic' | 'xbox' | 'gog' | 'manual';
+    deployMethod?: DeployMethod;
+    thunderstoreCommunity?: string;
+    nexusDomain?: string;
+    customFeedUrl?: string;
+  }): GameConfig {
+    const now = new Date().toISOString();
+    const profileId = uid('prof');
+    const gameId = uid('game');
+    const preset = ENGINE_PRESETS[input.engine] ?? ENGINE_PRESETS.universal;
+    const known = matchKnownGame(input.name, input.steamAppId);
+    const resolvedAppId = input.steamAppId || known?.steamAppId;
+
+    const coverImage =
+      input.coverImage && !input.coverImage.startsWith('./covers/')
+        ? input.coverImage
+        : resolvedAppId
+          ? getSteamHeroUrl(resolvedAppId)
+          : input.coverImage || './covers/star-voyager.jpg';
+
+    const thumbImage =
+      input.thumbImage || (resolvedAppId ? getSteamHeaderUrl(resolvedAppId) : coverImage);
+
+    const newGame: GameConfig = {
+      id: gameId,
+      name: input.name.trim() || '自定义游戏',
+      subtitle: input.subtitle?.trim() || preset.label,
+      engine: input.engine,
+      installPath: input.installPath.trim(),
+      modSubdir: input.modSubdir !== undefined ? input.modSubdir.trim() : preset.defaultSubdir,
+      executablePath: input.executablePath?.trim() || '',
+      coverImage,
+      thumbImage,
+      steamAppId: resolvedAppId,
+      storeSource: input.storeSource || 'manual',
+      accentTint: '#F0B44C',
+      deployMethod: input.deployMethod ?? this.state.settings.defaultDeployMethod,
+      thunderstoreCommunity: input.thunderstoreCommunity?.trim() || known?.thunderstoreCommunity || '',
+      nexusDomain: input.nexusDomain?.trim() || known?.nexusDomain || '',
+      customFeedUrl: input.customFeedUrl?.trim() || '',
+      activeProfileId: profileId,
+      profiles: [
+        {
+          id: profileId,
+          name: '默认方案',
+          description: '主配置方案',
+          enabledModIds: [],
+          loadOrder: [],
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      hasPendingChanges: false,
+    };
+
+    this.state.games.push(newGame);
+    this.state.modsByGame[gameId] = [];
+    this.addLog('success', `已添加游戏：${newGame.name}`, newGame.installPath || '待指定游戏目录');
+    this.emitState();
+    return newGame;
+  }
+
+  // ==================== Auto-Scan Installed PC Games & Official Posters ====================
+
+  async scanInstalledGames(): Promise<DetectedGameItem[]> {
+    const found = await scanInstalledPCGames(this.state.games);
+    this.addLog('info', `本机游戏扫描完成`, `共发现 ${found.length} 款已安装游戏`);
+    this.emitState();
+    return found;
+  }
+
+  importDetectedGames(items: DetectedGameItem[]): GameConfig[] {
+    const imported: GameConfig[] = [];
+    for (const item of items) {
+      // Check if an existing preset matches by steamAppId or name -> bind real path & official poster!
+      const existing = this.state.games.find(
+        (g) =>
+          (item.steamAppId && g.steamAppId === item.steamAppId) ||
+          g.name.trim().toLowerCase() === item.name.trim().toLowerCase() ||
+          (g.installPath &&
+            path.resolve(g.installPath).toLowerCase() === path.resolve(item.installPath).toLowerCase())
+      );
+
+      if (existing) {
+        existing.installPath = item.installPath;
+        existing.executablePath = item.executablePath || existing.executablePath;
+        existing.engine = item.engine;
+        existing.modSubdir = item.modSubdir;
+        existing.coverImage = item.coverImage;
+        existing.thumbImage = item.thumbImage;
+        existing.steamAppId = item.steamAppId;
+        existing.storeSource = item.storeSource;
+        existing.isSandbox = false;
+        if (item.thunderstoreCommunity && !existing.thunderstoreCommunity) {
+          existing.thunderstoreCommunity = item.thunderstoreCommunity;
+        }
+        if (item.nexusDomain && !existing.nexusDomain) {
+          existing.nexusDomain = item.nexusDomain;
+        }
+        imported.push(existing);
+      } else {
+        const added = this.addGame({
+          name: item.name,
+          engine: item.engine,
+          installPath: item.installPath,
+          modSubdir: item.modSubdir,
+          executablePath: item.executablePath,
+          coverImage: item.coverImage,
+          thumbImage: item.thumbImage,
+          steamAppId: item.steamAppId,
+          storeSource: item.storeSource,
+          thunderstoreCommunity: item.thunderstoreCommunity,
+          nexusDomain: item.nexusDomain,
+        });
+        imported.push(added);
+      }
+    }
+    this.addLog('success', `已导入/同步 ${imported.length} 款本机已安装游戏`);
+    this.emitState();
+    return imported;
+  }
+
+  async searchOfficialPosters(query: string): Promise<PosterSearchResult[]> {
+    return searchOfficialGamePosters(query);
+  }
+
+  readLocalPosterImage(filePath: string): string {
+    return readLocalImageAsDataUrl(filePath);
+  }
+
+  inspectGameFolder(folderPath: string) {
+    return inspectCustomGameFolder(folderPath);
+  }
+
+  updateGame(gameId: string, patch: Partial<GameConfig>): GameConfig {
+    const game = this.getGameOrThrow(gameId);
+    Object.assign(game, {
+      ...patch,
+      id: game.id,
+      profiles: patch.profiles ?? game.profiles,
+    });
+    this.addLog('info', `已更新游戏配置：${game.name}`);
+    this.emitState();
+    return game;
+  }
+
+  deleteGame(gameId: string): void {
+    const game = this.getGameOrThrow(gameId);
+    try {
+      if (game.installPath && fs.existsSync(game.installPath)) {
+        this.purgeGame(gameId);
+      }
+    } catch {
+      // ignore
+    }
+    this.state.games = this.state.games.filter((g) => g.id !== gameId);
+    delete this.state.modsByGame[gameId];
+    delete this.state.deployedByGame[gameId];
+    const stagingGameDir = path.join(this.state.settings.stagingRoot, gameId);
+    if (fs.existsSync(stagingGameDir)) {
+      fs.rmSync(stagingGameDir, { recursive: true, force: true });
+    }
+    this.addLog('warn', `已从游戏库移除：${game.name}`);
+    this.emitState();
+  }
+
+  // ==================== Framework Detection & One-Click Install ====================
+
+  checkFrameworksForGame(gameId: string): FrameworkStatusItem[] {
+    const game = this.getGameOrThrow(gameId);
+    const root = game.installPath && fs.existsSync(game.installPath) ? game.installPath : '';
+    const mods = this.state.modsByGame[gameId] ?? [];
+
+    const hasModNamed = (pattern: RegExp) =>
+      mods.some((m) => pattern.test(m.name) || (m.fullName && pattern.test(m.fullName)));
+
+    if (game.engine === 'bepinex') {
+      const corePath =
+        (root && findFileInTree(root, 'bepinex.core.dll', 4)) ||
+        (root && fs.existsSync(path.join(root, 'winhttp.dll')) ? 'winhttp.dll' : null);
+      const isValheim = game.thunderstoreCommunity?.toLowerCase() === 'valheim';
+
+      return [
+        {
+          id: 'bepinex',
+          name: isValheim ? 'BepInExPack Valheim' : 'BepInEx 5 核心框架',
+          subtitle: 'Unity 游戏 Mod 加载器（winhttp.dll + doorstop）',
+          description:
+            '绝大多数 Unity / Thunderstore 模组的运行前置。将自动解压部署至游戏根目录，无需手动覆盖文件。',
+          installed: Boolean(corePath) || hasModNamed(/bepinexpack/i),
+          detectedPath: corePath || (hasModNamed(/bepinexpack/i) ? '已入库（待部署）' : undefined),
+          canAutoInstall: true,
+          installLabel: '一键下载安装 BepInEx',
+          targetHint: '游戏根目录 (/)',
+          guideUrl: 'https://thunderstore.io/c/lethal-company/p/BepInEx/BepInExPack/',
+        },
+      ];
+    }
+
+    if (game.engine === 'unreal') {
+      const ue4ssPath =
+        (root && findFileInTree(root, 'ue4ss.dll', 5)) ||
+        (root && findFileInTree(root, 'dwmapi.dll', 5));
+      const paksModsPath = root ? findSubdirMatching(root, '~mods', 5) : null;
+
+      return [
+        {
+          id: 'ue4ss',
+          name: 'RE-UE4SS 虚幻脚本框架',
+          subtitle: 'Unreal Engine 蓝图/Lua 模组运行时',
+          description:
+            '用于加载虚幻引擎 Lua/LogicMods 脚本模组。点击一键安装将从 GitHub 拉取最新版并自动放入 Binaries/Win64。',
+          installed: Boolean(ue4ssPath) || hasModNamed(/ue4ss/i),
+          detectedPath: ue4ssPath || undefined,
+          canAutoInstall: true,
+          installLabel: '一键拉取 GitHub 最新版',
+          targetHint: 'Binaries/Win64',
+          guideUrl: 'https://github.com/UE4SS-RE/RE-UE4SS/releases',
+        },
+        {
+          id: 'unreal-mods-dir',
+          name: '~mods 资产挂载目录',
+          subtitle: 'Content/Paks/~mods',
+          description: '虚幻引擎常规 .pak / .ucas / .utoc 替换类模组的标准生效目录。',
+          installed: Boolean(paksModsPath),
+          detectedPath: paksModsPath || undefined,
+          canAutoInstall: true,
+          installLabel: '一键创建 ~mods 目录',
+          targetHint: game.modSubdir || 'Content/Paks/~mods',
+        },
+      ];
+    }
+
+    if (game.engine === 'bethesda') {
+      const sfse = root ? findFileInTree(root, 'sfse_loader.exe', 2) : null;
+      const skse = root ? findFileInTree(root, 'skse64_loader.exe', 2) : null;
+      const iniFile = root ? path.join(root, 'StarfieldCustom.ini') : '';
+      const hasArchiveIni =
+        Boolean(iniFile && fs.existsSync(iniFile)) &&
+        fs.readFileSync(iniFile, 'utf-8').includes('bInvalidateOlderFiles=1');
+
+      return [
+        {
+          id: 'bethesda-archive',
+          name: 'Archive Invalidation 松散文件开关',
+          subtitle: 'bInvalidateOlderFiles=1',
+          description:
+            'Bethesda 引擎加载 Data/ 目录下松散材质与模型 Mod 必须开启此 INI 配置，否则 Mod 不会生效。',
+          installed: hasArchiveIni,
+          detectedPath: hasArchiveIni ? 'StarfieldCustom.ini' : undefined,
+          canAutoInstall: true,
+          installLabel: '一键写入生效配置',
+          targetHint: '游戏根目录 / StarfieldCustom.ini',
+        },
+        {
+          id: 'script-extender',
+          name: 'SFSE / SKSE 脚本扩展框架',
+          subtitle: 'DLL 插件加载前置',
+          description:
+            '需要 DLL 注入的高级 Mod 依赖 Script Extender（SFSE / SKSE），可从 Nexus 或官方发布页获取后直接拖入并指定部署到“游戏根目录”。',
+          installed: Boolean(sfse || skse),
+          detectedPath: sfse || skse || undefined,
+          canAutoInstall: false,
+          installLabel: '打开官方下载页',
+          targetHint: '游戏根目录 (/)',
+          guideUrl: 'https://www.nexusmods.com/starfield/mods/106',
+        },
+      ];
+    }
+
+    if (game.engine === 're-engine') {
+      const refPath = root && fs.existsSync(path.join(root, 'dinput8.dll')) ? 'dinput8.dll' : null;
+      return [
+        {
+          id: 'reframework',
+          name: 'REFramework 核心框架',
+          subtitle: 'dinput8.dll · Lua 与松散文件加载器',
+          description: '卡普空 RE 引擎必备框架，解锁松散文件加载与脚本扩展。',
+          installed: Boolean(refPath) || hasModNamed(/reframework/i),
+          detectedPath: refPath || undefined,
+          canAutoInstall: true,
+          installLabel: '一键拉取 GitHub 最新版',
+          targetHint: '游戏根目录 (/)',
+          guideUrl: 'https://github.com/praydog/REFramework/releases',
+        },
+      ];
+    }
+
+    const targetDir = root && game.modSubdir ? path.join(root, game.modSubdir) : root;
+    return [
+      {
+        id: 'universal-dir',
+        name: '目标 Mod 目录检查',
+        subtitle: game.modSubdir || '游戏根目录',
+        description: '确保目标目录存在且具备写入权限，单 Mod 可在详情面板单独指定不同子目录。',
+        installed: Boolean(targetDir && fs.existsSync(targetDir)),
+        detectedPath: targetDir && fs.existsSync(targetDir) ? game.modSubdir || '/' : undefined,
+        canAutoInstall: true,
+        installLabel: '创建目标目录',
+        targetHint: game.modSubdir || '/',
+      },
+    ];
+  }
+
+  async installFramework(gameId: string, frameworkId: string): Promise<{ message: string }> {
+    const game = this.getGameOrThrow(gameId);
+
+    if (frameworkId === 'bepinex') {
+      const isValheim = game.thunderstoreCommunity?.toLowerCase() === 'valheim';
+      const owner = isValheim ? 'denikson' : 'BepInEx';
+      const pkgName = isValheim ? 'BepInExPack_Valheim' : 'BepInExPack';
+      const pkg = await this.online.fetchThunderstoreSinglePackage(owner, pkgName);
+      if (!pkg || !pkg.downloadUrl) {
+        throw new Error(`无法从 Thunderstore 获取 ${owner}-${pkgName}，请检查网络连接。`);
+      }
+
+      const installed = await this.installOnlineMod(gameId, pkg, {
+        installDependencies: false,
+        forceTargetSubdir: '',
+        isFramework: true,
+      });
+      return {
+        message: `已一键安装核心框架 ${installed.name} v${installed.version} 至游戏根目录`,
+      };
+    }
+
+    if (frameworkId === 'ue4ss') {
+      const rel = await this.online.fetchLatestGitHubReleaseZip('UE4SS-RE/RE-UE4SS', /UE4SS_v/i);
+      const binSubdir =
+        (game.installPath && findSubdirMatching(game.installPath, 'binaries/win64', 4)) ||
+        'Binaries/Win64';
+
+      const synthetic: OnlineModItem = {
+        id: 'framework_ue4ss',
+        source: 'custom-url',
+        name: 'RE-UE4SS Framework',
+        fullName: 'UE4SS-RE-UE4SS',
+        author: 'UE4SS-RE',
+        summary: 'Unreal Engine 4/5 蓝图与 Lua 脚本注入框架',
+        description: `来自 GitHub Release (${rel.assetName})`,
+        version: rel.version,
+        downloads: 0,
+        rating: 0,
+        categories: ['核心框架'],
+        packageUrl: rel.htmlUrl,
+        downloadUrl: rel.downloadUrl,
+        updatedAt: new Date().toISOString(),
+        dependencies: [],
+      };
+      await this.installOnlineMod(gameId, synthetic, {
+        installDependencies: false,
+        forceTargetSubdir: binSubdir,
+        isFramework: true,
+      });
+      return { message: `已从 GitHub 一键安装 UE4SS v${rel.version} 至 ${binSubdir}` };
+    }
+
+    if (frameworkId === 'reframework') {
+      const rel = await this.online.fetchLatestGitHubReleaseZip('praydog/REFramework');
+      const synthetic: OnlineModItem = {
+        id: 'framework_reframework',
+        source: 'custom-url',
+        name: 'REFramework',
+        fullName: 'praydog-REFramework',
+        author: 'praydog',
+        summary: 'RE 引擎核心 Mod 框架',
+        description: `来自 GitHub Release (${rel.assetName})`,
+        version: rel.version,
+        downloads: 0,
+        rating: 0,
+        categories: ['核心框架'],
+        packageUrl: rel.htmlUrl,
+        downloadUrl: rel.downloadUrl,
+        updatedAt: new Date().toISOString(),
+        dependencies: [],
+      };
+      await this.installOnlineMod(gameId, synthetic, {
+        installDependencies: false,
+        forceTargetSubdir: '',
+        isFramework: true,
+      });
+      return { message: `已安装 REFramework v${rel.version} 至游戏根目录` };
+    }
+
+    if (!game.installPath || !fs.existsSync(game.installPath)) {
+      throw new Error('请先为该游戏绑定安装目录或创建本地测试沙盒，再执行目录初始化。');
+    }
+
+    if (frameworkId === 'unreal-mods-dir' || frameworkId === 'universal-dir') {
+      const target = game.modSubdir
+        ? path.join(game.installPath, game.modSubdir)
+        : game.installPath;
+      fs.mkdirSync(target, { recursive: true });
+      this.addLog('success', `已初始化目录：${game.modSubdir || '/'}`, target);
+      this.emitState();
+      return { message: `已创建目标目录：${target}` };
+    }
+
+    if (frameworkId === 'bethesda-archive') {
+      const iniPath = path.join(game.installPath, 'StarfieldCustom.ini');
+      const block = `\n[Archive]\nbInvalidateOlderFiles=1\nsResourceDataDirsFinal=\n`;
+      if (fs.existsSync(iniPath)) {
+        const cur = fs.readFileSync(iniPath, 'utf-8');
+        if (!cur.includes('bInvalidateOlderFiles=1')) {
+          fs.writeFileSync(iniPath, cur + block, 'utf-8');
+        }
+      } else {
+        fs.writeFileSync(iniPath, block.trimStart(), 'utf-8');
+      }
+      this.addLog('success', '已写入 Archive Invalidation 松散文件配置', iniPath);
+      this.emitState();
+      return { message: '已成功写入 StarfieldCustom.ini（bInvalidateOlderFiles=1）' };
+    }
+
+    throw new Error(`暂不支持自动安装框架类型：${frameworkId}`);
+  }
+
+  // ==================== Auto-Resolve Missing Dependencies ====================
+
+  async resolveMissingDependencies(
+    gameId: string
+  ): Promise<{ enabledCount: number; installedCount: number; failed: string[] }> {
+    const game = this.getGameOrThrow(gameId);
+    const mods = this.state.modsByGame[gameId] ?? [];
+    const profile = this.getActiveProfile(game);
+    const issues = computeDependencyIssues(mods, profile);
+
+    let enabledCount = 0;
+    let installedCount = 0;
+    const failed: string[] = [];
+    const handledMissing = new Set<string>();
+
+    for (const issue of issues) {
+      if (issue.status === 'disabled' && issue.existingModId) {
+        this.toggleMod(gameId, issue.existingModId, true);
+        enabledCount++;
+        continue;
+      }
+
+      const key = issue.depFullName.toLowerCase();
+      if (handledMissing.has(key)) continue;
+      handledMissing.add(key);
+
+      try {
+        const match = await this.online.findThunderstorePackageByDep(
+          game.thunderstoreCommunity || '',
+          issue.depString
+        );
+        if (!match) {
+          failed.push(issue.depString);
+          continue;
+        }
+        const isBepInEx = /bepinexpack/i.test(match.item.fullName);
+        await this.installOnlineMod(gameId, match.item, {
+          versionNumber: match.version.versionNumber,
+          installDependencies: false,
+          forceTargetSubdir: isBepInEx ? '' : undefined,
+          isFramework: isBepInEx,
+        });
+        installedCount++;
+      } catch {
+        failed.push(issue.depString);
+      }
+    }
+
+    if (enabledCount > 0 || installedCount > 0) {
+      this.addLog(
+        'success',
+        `前置依赖自动补齐完成`,
+        `新安装 ${installedCount} 个、重新启用 ${enabledCount} 个${failed.length ? `，${failed.length} 个需手动获取` : ''}`
+      );
+      this.emitState();
+    }
+
+    return { enabledCount, installedCount, failed };
+  }
+
+  // ==================== Mod Update Checker & One-Click Updater ====================
+
+  async checkUpdatesForGame(gameId: string): Promise<ModUpdateInfo[]> {
+    const game = this.getGameOrThrow(gameId);
+    const mods = this.state.modsByGame[gameId] ?? [];
+    const updates: ModUpdateInfo[] = [];
+
+    for (const mod of mods) {
+      try {
+        if (mod.source === 'thunderstore' && mod.fullName && mod.fullName.includes('-')) {
+          const [owner, ...rest] = mod.fullName.split('-');
+          const pkgName = rest.join('-');
+          const remote = await this.online.fetchThunderstoreSinglePackage(owner, pkgName);
+          if (remote && compareVersions(remote.version, mod.version) > 0) {
+            updates.push({
+              modId: mod.id,
+              modName: mod.name,
+              currentVersion: mod.version,
+              latestVersion: remote.version,
+              source: 'thunderstore',
+              downloadUrl: remote.downloadUrl,
+              packageUrl: remote.packageUrl,
+              updatedAt: remote.updatedAt,
+              onlineItem: remote,
+            });
+          }
+        } else if (
+          mod.source === 'nexus' &&
+          mod.nexusDomain &&
+          mod.nexusModId &&
+          this.state.settings.nexusApiKey
+        ) {
+          const remote = await this.online.fetchNexusModInfo(
+            mod.nexusDomain,
+            mod.nexusModId,
+            this.state.settings.nexusApiKey
+          );
+          if (remote && compareVersions(remote.version, mod.version) > 0) {
+            updates.push({
+              modId: mod.id,
+              modName: mod.name,
+              currentVersion: mod.version,
+              latestVersion: remote.version,
+              source: 'nexus',
+              packageUrl: remote.packageUrl,
+              updatedAt: remote.updatedAt,
+              onlineItem: remote,
+            });
+          }
+        }
+      } catch {
+        // skip single failure
+      }
+    }
+
+    this.addLog(
+      'info',
+      `${game.name} 更新检查完成`,
+      updates.length > 0 ? `发现 ${updates.length} 个可更新 Mod` : '当前全部 Mod 均为最新版本'
+    );
+    this.emitState();
+    return updates;
+  }
+
+  async updateInstalledMod(gameId: string, update: ModUpdateInfo): Promise<InstalledMod> {
+    const mods = this.state.modsByGame[gameId] ?? [];
+    const existing = mods.find((m) => m.id === update.modId);
+    if (!update.onlineItem) {
+      throw new Error('缺少目标版本在线元数据，无法执行自动更新。');
+    }
+    const updated = await this.installOnlineMod(gameId, update.onlineItem, {
+      versionNumber: update.latestVersion,
+      installDependencies: false,
+      forceTargetSubdir: existing?.targetSubdirOverride ?? undefined,
+      isFramework: existing?.isFramework,
+    });
+    return updated;
+  }
+
+  // ==================== Per-Mod Custom Deploy Target Directory ====================
+
+  setModTargetSubdir(gameId: string, modId: string, targetSubdir: string | null): InstalledMod {
+    const game = this.getGameOrThrow(gameId);
+    const mods = this.state.modsByGame[gameId] ?? [];
+    const mod = mods.find((m) => m.id === modId);
+    if (!mod) throw new Error('未找到指定 Mod');
+
+    mod.targetSubdirOverride = targetSubdir === null ? null : cleanSubdir(targetSubdir);
+    mod.updatedAt = new Date().toISOString();
+    game.hasPendingChanges = true;
+    this.addLog(
+      'info',
+      `已修改部署目标目录：${mod.name}`,
+      targetSubdir === null ? '恢复引擎自动识别' : targetSubdir === '' ? '游戏根目录 (/)' : targetSubdir
+    );
+    this.emitState();
+    return mod;
+  }
+
+  // ==================== Real nxm:// Link Installer ====================
+
+  async installFromNxmUrl(rawUrl: string, preferredGameId?: string): Promise<InstalledMod> {
+    const u = new URL(rawUrl.trim());
+    if (u.protocol !== 'nxm:') {
+      throw new Error('无效的 nxm:// 链接格式');
+    }
+    const gameDomain = u.hostname.toLowerCase();
+    const match = u.pathname.match(/\/mods\/(\d+)\/files\/(\d+)/i);
+    if (!match) {
+      throw new Error('无法从 nxm:// 链接解析 Mod ID 和 File ID');
+    }
+    const modId = Number(match[1]);
+    const fileId = Number(match[2]);
+    const key = u.searchParams.get('key') || undefined;
+    const expires = u.searchParams.get('expires') || undefined;
+
+    // Match game by nexusDomain or fallback to preferredGameId
+    const targetGame =
+      this.state.games.find((g) => g.nexusDomain?.toLowerCase() === gameDomain) ||
+      (preferredGameId ? this.state.games.find((g) => g.id === preferredGameId) : undefined) ||
+      this.state.games[0];
+
+    if (!targetGame) {
+      throw new Error('游戏库为空，请先添加一个游戏再使用 nxm:// 一键安装。');
+    }
+
+    const resolved = await this.online.resolveNexusDownloadUrl(
+      gameDomain,
+      modId,
+      this.state.settings.nexusApiKey,
+      fileId,
+      key,
+      expires
+    );
+
+    const syntheticItem: OnlineModItem = {
+      id: `nexus_${gameDomain}_${modId}`,
+      source: 'nexus',
+      name: resolved.modName,
+      fullName: `${resolved.author}-${resolved.modName}`,
+      author: resolved.author,
+      summary: resolved.summary,
+      description: resolved.summary,
+      version: resolved.version,
+      downloads: 0,
+      rating: 0,
+      categories: ['Nexus Mods'],
+      iconUrl: resolved.iconUrl,
+      packageUrl: `https://www.nexusmods.com/${gameDomain}/mods/${modId}`,
+      downloadUrl: resolved.downloadUrl,
+      updatedAt: new Date().toISOString(),
+      dependencies: [],
+      nexusModId: modId,
+      nexusDomain: gameDomain,
+    };
+
+    return this.installOnlineMod(targetGame.id, syntheticItem, {
+      installDependencies: false,
+      mirrors: resolved.mirrors,
+    });
+  }
+
+  // ==================== Sandbox Testing Helper ====================
+
+  createSandboxForGame(gameId: string): { installPath: string; executablePath: string } {
+    const game = this.getGameOrThrow(gameId);
+    const sandboxDir = path.join(this.userDataDir, 'sandbox-games', sanitizeSegment(game.name));
+    fs.mkdirSync(sandboxDir, { recursive: true });
+
+    const targetSub = game.modSubdir ? path.join(sandboxDir, game.modSubdir) : sandboxDir;
+    fs.mkdirSync(targetSub, { recursive: true });
+
+    const baseConfigPath = path.join(targetSub, 'game_balance.cfg');
+    if (!fs.existsSync(baseConfigPath)) {
+      fs.writeFileSync(
+        baseConfigPath,
+        `; Original vanilla config for ${game.name}\n[Core]\nMaxPlayers=4\nHudScale=1.0\nLightingPreset=Default\n`,
+        'utf-8'
+      );
+    }
+
+    const launcherBat = path.join(sandboxDir, 'Launch_Sandbox.bat');
+    fs.writeFileSync(
+      launcherBat,
+      `@echo off\r\necho ==========================================\r\necho  Star_Modmanager Sandbox: ${game.name}\r\necho  Active Mod Files:\r\necho ==========================================\r\ndir /s /b "${sandboxDir}"\r\npause\r\n`,
+      'utf-8'
+    );
+
+    game.installPath = sandboxDir;
+    game.executablePath = 'Launch_Sandbox.bat';
+    game.isSandbox = true;
+    this.addLog('success', `已为 ${game.name} 创建本地测试沙盒`, sandboxDir);
+    this.emitState();
+    return { installPath: sandboxDir, executablePath: game.executablePath };
+  }
+
+  async installSampleDemoMods(gameId: string): Promise<InstalledMod[]> {
+    const game = this.getGameOrThrow(gameId);
+    if (!game.installPath || !fs.existsSync(game.installPath)) {
+      this.createSandboxForGame(gameId);
+    }
+
+    const tmpDir = path.join(this.userDataDir, 'tmp-samples');
+    fs.mkdirSync(tmpDir, { recursive: true });
+
+    const makeZip = (fileName: string, files: Record<string, string>) => {
+      const zip = new AdmZip();
+      for (const [rel, content] of Object.entries(files)) {
+        zip.addFile(rel, Buffer.from(content, 'utf-8'));
+      }
+      const outPath = path.join(tmpDir, fileName);
+      zip.writeZip(outPath);
+      return outPath;
+    };
+
+    const zip1 = makeZip('Starlight_HUD_Overhaul_v2.1.0.zip', {
+      'manifest.json': JSON.stringify(
+        {
+          name: 'Starlight_HUD_Overhaul',
+          version_number: '2.1.0',
+          author: 'NovaCraft',
+          description: '重构游戏内 HUD 布局、高对比度雷达与自定义缩放参数（演示示例 Mod）。',
+          dependencies: game.engine === 'bepinex' ? ['BepInEx-BepInExPack-5.4.2100'] : [],
+        },
+        null,
+        2
+      ),
+      'game_balance.cfg': `; Modified by Starlight HUD Overhaul\n[Core]\nMaxPlayers=4\nHudScale=1.25\nCompassStyle=Minimal\n`,
+      'StarlightHUD/hud_layout.json': JSON.stringify({ theme: 'obsidian-amber', opacity: 0.92 }, null, 2),
+      'StarlightHUD/StarlightHUD.dll': '// simulated plugin binary payload',
+    });
+
+    const zip2 = makeZip('Coop_Expanded_Lobby_v1.4.2.zip', {
+      'manifest.json': JSON.stringify(
+        {
+          name: 'Coop_Expanded_Lobby',
+          version_number: '1.4.2',
+          author: 'OrbitWorks',
+          description: '解锁 16 人联机房间上限并调整平衡参数，与 HUD Mod 共享 game_balance.cfg 以演示冲突检测。',
+          dependencies: [],
+        },
+        null,
+        2
+      ),
+      'game_balance.cfg': `; Modified by Coop Expanded Lobby\n[Core]\nMaxPlayers=16\nHudScale=1.0\nLobbySyncRate=60\n`,
+      'CoopExpanded/lobby_rules.json': JSON.stringify({ maxPlayers: 16, dropIn: true }, null, 2),
+    });
+
+    const installed1 = await this.installLocalMod(gameId, zip1);
+    const installed2 = await this.installLocalMod(gameId, zip2);
+    return [installed1, installed2];
+  }
+
+  // ==================== Mod Structure Normalization ====================
+
+  private normalizeStagedLayout(
+    rawDir: string,
+    finalDir: string,
+    game: GameConfig,
+    modSafeName: string,
+    forceRootLayout = false
+  ): {
+    manifest?: {
+      name?: string;
+      version_number?: string;
+      author?: string;
+      description?: string;
+      dependencies?: string[];
+      website_url?: string;
+    };
+    iconDataUrl?: string;
+    autoBaseSubdir: string;
+  } {
+    fs.mkdirSync(finalDir, { recursive: true });
+
+    const engineRoots = new Set(['bepinex', 'plugins', 'patchers', 'config', 'data', 'content', 'natives', 'mods']);
+    let workDir = rawDir;
+    for (let depth = 0; depth < 3; depth++) {
+      const entries = fs.readdirSync(workDir, { withFileTypes: true }).filter((e) => e.name !== '__MACOSX');
+      if (entries.length === 1 && entries[0].isDirectory()) {
+        if (engineRoots.has(entries[0].name.toLowerCase())) {
+          break;
+        }
+        workDir = path.join(workDir, entries[0].name);
+      } else {
+        break;
+      }
+    }
+
+    // Parse Thunderstore manifest.json & icon.png if present
+    let manifest:
+      | {
+          name?: string;
+          version_number?: string;
+          author?: string;
+          description?: string;
+          dependencies?: string[];
+          website_url?: string;
+        }
+      | undefined;
+    const manifestPath = path.join(workDir, 'manifest.json');
+    if (fs.existsSync(manifestPath)) {
+      try {
+        manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+      } catch {
+        // ignore
+      }
+    }
+
+    let iconDataUrl: string | undefined;
+    const iconPath = path.join(workDir, 'icon.png');
+    if (fs.existsSync(iconPath)) {
+      try {
+        const buf = fs.readFileSync(iconPath);
+        if (buf.length < 600_000) {
+          iconDataUrl = `data:image/png;base64,${buf.toString('base64')}`;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // Special smart handling for Thunderstore BepInExPack packages:
+    // They contain a `BepInExPack/` or `BepInExPack_Valheim/` folder holding `winhttp.dll`, `doorstop_config.ini`, `BepInEx/`
+    const topEntries = fs
+      .readdirSync(workDir, { withFileTypes: true })
+      .filter((e) => e.name !== '__MACOSX');
+    const bepPackDir = topEntries.find(
+      (e) => e.isDirectory() && /^bepinexpack/i.test(e.name)
+    );
+    if (bepPackDir) {
+      copyDirRecursive(path.join(workDir, bepPackDir.name), finalDir);
+      return { manifest, iconDataUrl, autoBaseSubdir: '' };
+    }
+
+    if (forceRootLayout) {
+      for (const entry of topEntries) {
+        const lower = entry.name.toLowerCase();
+        if (lower === 'manifest.json' || lower === 'icon.png' || lower === 'readme.md' || lower === 'changelog.md') {
+          continue;
+        }
+        const src = path.join(workDir, entry.name);
+        if (entry.isDirectory()) {
+          copyDirRecursive(src, path.join(finalDir, entry.name));
+        } else {
+          fs.copyFileSync(src, path.join(finalDir, entry.name));
+        }
+      }
+      return { manifest, iconDataUrl, autoBaseSubdir: '' };
+    }
+
+    const topLower = new Set(topEntries.map((e) => e.name.toLowerCase()));
+    const modSubdir = cleanSubdir(game.modSubdir);
+    let autoBaseSubdir = modSubdir;
+
+    if (game.engine === 'bepinex') {
+      if (topLower.has('bepinex')) {
+        copyDirRecursive(workDir, finalDir);
+        autoBaseSubdir = '';
+      } else if (topLower.has('plugins') || topLower.has('patchers') || topLower.has('config')) {
+        const bepTarget = path.join(finalDir, 'BepInEx');
+        fs.mkdirSync(bepTarget, { recursive: true });
+        for (const entry of topEntries) {
+          const lower = entry.name.toLowerCase();
+          if (lower === 'manifest.json' || lower === 'icon.png' || lower === 'readme.md' || lower === 'changelog.md') {
+            continue;
+          }
+          const src = path.join(workDir, entry.name);
+          if (lower === 'plugins' || lower === 'patchers' || lower === 'config' || lower === 'core') {
+            copyDirRecursive(src, path.join(bepTarget, entry.name));
+          } else {
+            const fallbackPlugin = path.join(bepTarget, 'plugins', modSafeName);
+            fs.mkdirSync(fallbackPlugin, { recursive: true });
+            if (entry.isDirectory()) {
+              copyDirRecursive(src, path.join(fallbackPlugin, entry.name));
+            } else {
+              fs.copyFileSync(src, path.join(fallbackPlugin, entry.name));
+            }
+          }
+        }
+        autoBaseSubdir = '';
+      } else {
+        const target = modSubdir ? path.join(finalDir, modSubdir) : finalDir;
+        fs.mkdirSync(target, { recursive: true });
+        for (const entry of topEntries) {
+          const lower = entry.name.toLowerCase();
+          if (lower === 'manifest.json' || lower === 'icon.png' || lower === 'readme.md' || lower === 'changelog.md') {
+            continue;
+          }
+          const src = path.join(workDir, entry.name);
+          if (entry.isDirectory()) {
+            copyDirRecursive(src, path.join(target, entry.name));
+          } else {
+            fs.copyFileSync(src, path.join(target, entry.name));
+          }
+        }
+      }
+    } else if (game.engine === 'unreal') {
+      const target = modSubdir ? path.join(finalDir, modSubdir) : finalDir;
+      fs.mkdirSync(target, { recursive: true });
+      const allFiles = walkFiles(workDir);
+      const hasPak = allFiles.some((f) => /\.(pak|ucas|utoc)$/i.test(f));
+      if (hasPak && !topLower.has('content')) {
+        for (const rel of allFiles) {
+          if (/\.(pak|ucas|utoc)$/i.test(rel)) {
+            fs.copyFileSync(path.join(workDir, rel), path.join(target, path.basename(rel)));
+          }
+        }
+      } else if (topLower.has('content')) {
+        copyDirRecursive(workDir, finalDir);
+        autoBaseSubdir = '';
+      } else {
+        copyDirRecursive(workDir, target);
+      }
+    } else if (game.engine === 'bethesda') {
+      if (topLower.has('data')) {
+        copyDirRecursive(workDir, finalDir);
+        autoBaseSubdir = '';
+      } else {
+        const target = modSubdir ? path.join(finalDir, modSubdir) : finalDir;
+        copyDirRecursive(workDir, target);
+      }
+    } else {
+      const target = modSubdir ? path.join(finalDir, modSubdir) : finalDir;
+      copyDirRecursive(workDir, target);
+    }
+
+    if (walkFiles(finalDir).length === 0) {
+      const target = modSubdir ? path.join(finalDir, modSubdir, modSafeName) : finalDir;
+      copyDirRecursive(workDir, target);
+    }
+
+    return { manifest, iconDataUrl, autoBaseSubdir };
+  }
+
+  private safeExtractZip(zipPath: string, destDir: string): void {
+    const zip = new AdmZip(zipPath);
+    const resolvedDest = path.resolve(destDir);
+    fs.mkdirSync(resolvedDest, { recursive: true });
+
+    for (const entry of zip.getEntries()) {
+      const entryName = entry.entryName.replace(/\\/g, '/');
+      if (!entryName || entryName.startsWith('__MACOSX/')) continue;
+      const targetPath = path.resolve(resolvedDest, entryName);
+      if (!targetPath.startsWith(resolvedDest + path.sep) && targetPath !== resolvedDest) {
+        continue;
+      }
+      if (entry.isDirectory) {
+        fs.mkdirSync(targetPath, { recursive: true });
+      } else {
+        fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+        fs.writeFileSync(targetPath, entry.getData());
+      }
+    }
+  }
+
+  // ==================== Install Local Mod ====================
+
+  async installLocalMod(
+    gameId: string,
+    sourcePath: string,
+    metaOverride?: Partial<InstalledMod>
+  ): Promise<InstalledMod> {
+    const game = this.getGameOrThrow(gameId);
+    if (!fs.existsSync(sourcePath)) {
+      throw new Error(`找不到本地文件或目录：${sourcePath}`);
+    }
+
+    const stat = fs.statSync(sourcePath);
+    const baseName = path.basename(sourcePath, path.extname(sourcePath));
+    const modId = uid('mod');
+    const modStagingRoot = this.getModStagingDir(gameId, modId);
+    const rawExtractDir = path.join(modStagingRoot, '_raw');
+    const filesDir = path.join(modStagingRoot, 'files');
+
+    fs.mkdirSync(rawExtractDir, { recursive: true });
+
+    try {
+      if (stat.isDirectory()) {
+        copyDirRecursive(sourcePath, rawExtractDir);
+      } else if (sourcePath.toLowerCase().endsWith('.zip')) {
+        this.safeExtractZip(sourcePath, rawExtractDir);
+      } else {
+        fs.copyFileSync(sourcePath, path.join(rawExtractDir, path.basename(sourcePath)));
+      }
+
+      const forceRoot =
+        metaOverride?.isFramework === true ||
+        (metaOverride?.targetSubdirOverride !== undefined && metaOverride?.targetSubdirOverride !== null);
+
+      const { manifest, iconDataUrl, autoBaseSubdir } = this.normalizeStagedLayout(
+        rawExtractDir,
+        filesDir,
+        game,
+        sanitizeSegment(metaOverride?.name || baseName),
+        forceRoot
+      );
+
+      fs.rmSync(rawExtractDir, { recursive: true, force: true });
+
+      const files = walkFiles(filesDir);
+      const sizeBytes = dirSizeBytes(filesDir);
+      const now = new Date().toISOString();
+
+      const mod: InstalledMod = {
+        id: modId,
+        gameId,
+        name: (metaOverride?.name || manifest?.name || baseName).replace(/_/g, ' '),
+        fullName: metaOverride?.fullName || manifest?.name || baseName,
+        version: metaOverride?.version || manifest?.version_number || '1.0.0',
+        author: metaOverride?.author || manifest?.author || '本地导入',
+        description: metaOverride?.description || manifest?.description || '从本地压缩包或目录导入的 Mod。',
+        source: metaOverride?.source || 'local',
+        sourceId: metaOverride?.sourceId,
+        sourceUrl: metaOverride?.sourceUrl || manifest?.website_url,
+        nexusModId: metaOverride?.nexusModId,
+        nexusDomain: metaOverride?.nexusDomain,
+        iconUrl: metaOverride?.iconUrl || iconDataUrl,
+        categories: metaOverride?.categories?.length ? metaOverride.categories : ['本地导入'],
+        dependencies: metaOverride?.dependencies ?? manifest?.dependencies ?? [],
+        files,
+        autoBaseSubdir,
+        targetSubdirOverride: metaOverride?.targetSubdirOverride ?? null,
+        isFramework: metaOverride?.isFramework,
+        sizeBytes,
+        installedAt: now,
+        updatedAt: now,
+      };
+
+      const list = this.state.modsByGame[gameId] ?? [];
+      const existingIdx = list.findIndex(
+        (m) =>
+          (mod.sourceId && m.sourceId === mod.sourceId) ||
+          (mod.fullName && m.fullName?.toLowerCase() === mod.fullName.toLowerCase() && mod.source === m.source)
+      );
+
+      if (existingIdx >= 0) {
+        const old = list[existingIdx];
+        // Preserve custom target directory when upgrading an existing mod!
+        if (mod.targetSubdirOverride === null && old.targetSubdirOverride !== undefined) {
+          mod.targetSubdirOverride = old.targetSubdirOverride;
+        }
+        const oldDir = this.getModStagingDir(gameId, old.id);
+        if (fs.existsSync(oldDir)) {
+          fs.rmSync(oldDir, { recursive: true, force: true });
+        }
+        list.splice(existingIdx, 1, mod);
+        for (const p of game.profiles) {
+          p.enabledModIds = p.enabledModIds.map((id) => (id === old.id ? mod.id : id));
+          p.loadOrder = p.loadOrder.map((id) => (id === old.id ? mod.id : id));
+        }
+      } else {
+        list.push(mod);
+        const active = this.getActiveProfile(game);
+        if (!active.enabledModIds.includes(mod.id)) {
+          active.enabledModIds.push(mod.id);
+        }
+        if (!active.loadOrder.includes(mod.id)) {
+          active.loadOrder.push(mod.id);
+        }
+        active.updatedAt = now;
+      }
+
+      this.state.modsByGame[gameId] = list;
+      game.hasPendingChanges = true;
+      this.addLog('success', `已安装 Mod：${mod.name} v${mod.version}`, `包含 ${files.length} 个文件`);
+
+      if (this.state.settings.autoDeployOnInstall && game.installPath && fs.existsSync(game.installPath)) {
+        await this.deployGame(gameId);
+      } else {
+        this.emitState();
+      }
+
+      return mod;
+    } catch (err) {
+      if (fs.existsSync(modStagingRoot)) {
+        fs.rmSync(modStagingRoot, { recursive: true, force: true });
+      }
+      throw err;
+    }
+  }
+
+  // ==================== Online Download & Install (Multi-Thread + Resume + CDN Race) ====================
+
+  cancelDownloadTask(taskId: string): boolean {
+    const controller = this.activeDownloads.get(taskId);
+    if (!controller) return false;
+    controller.abort(new Error('已暂停下载（进度已自动保存，点击「继续续传」可从断点恢复）'));
+    return true;
+  }
+
+  async retryDownloadTask(taskId: string): Promise<InstalledMod> {
+    const job = this.retryJobs.get(taskId);
+    if (!job) {
+      throw new Error('该下载任务已不可重试，请从在线模组库重新发起下载。');
+    }
+    this.retryJobs.delete(taskId);
+    return job();
+  }
+
+  async installOnlineMod(
+    gameId: string,
+    item: OnlineModItem,
+    options: {
+      versionNumber?: string;
+      fileId?: number;
+      installDependencies?: boolean;
+      forceTargetSubdir?: string;
+      isFramework?: boolean;
+      mirrors?: DownloadMirror[];
+      reuseTaskId?: string;
+    } = {}
+  ): Promise<InstalledMod> {
+    const game = this.getGameOrThrow(gameId);
+
+    const selectedVersion = options.versionNumber
+      ? item.versions?.find((v) => v.versionNumber === options.versionNumber)
+      : item.versions?.[0];
+
+    let downloadUrl = selectedVersion?.downloadUrl || item.downloadUrl || '';
+    let mirrors: DownloadMirror[] = options.mirrors ? [...options.mirrors] : [];
+    let versionNum = selectedVersion?.versionNumber || item.version || '1.0.0';
+    let modName = item.name;
+    const deps = selectedVersion?.dependencies ?? item.dependencies ?? [];
+
+    const taskId = options.reuseTaskId || uid('dl');
+    const configuredThreads = Math.max(
+      1,
+      Math.min(16, Math.floor(this.state.settings.downloadThreads ?? 8))
+    );
+    const enableMultiThread = this.state.settings.downloadMultiThreadEnabled !== false;
+    const enableCdnRace = this.state.settings.downloadCdnRaceEnabled !== false;
+
+    const task: DownloadTask = {
+      id: taskId,
+      gameId,
+      modName,
+      version: versionNum,
+      source: item.source,
+      status: 'downloading',
+      progress: 0,
+      downloadedBytes: 0,
+      totalBytes: selectedVersion?.fileSize || item.fileSize || 0,
+      speedBytesPerSec: 0,
+      threads: enableMultiThread ? configuredThreads : 1,
+      resumedBytes: 0,
+      canRetry: false,
+      message: '正在连接下载节点...',
+      createdAt: this.tasks.get(taskId)?.createdAt || new Date().toISOString(),
+    };
+    this.emitTask(task);
+
+    const abortController = new AbortController();
+    this.activeDownloads.set(taskId, abortController);
+
+    try {
+      if (item.source === 'nexus' && (!downloadUrl || mirrors.length === 0) && item.nexusDomain && item.nexusModId) {
+        task.message = '正在向 Nexus API 请求多节点 CDN 镜像列表...';
+        this.emitTask(task);
+        const resolved = await this.online.resolveNexusDownloadUrl(
+          item.nexusDomain,
+          item.nexusModId,
+          this.state.settings.nexusApiKey,
+          options.fileId
+        );
+        downloadUrl = resolved.downloadUrl;
+        mirrors = resolved.mirrors;
+        versionNum = resolved.version;
+        modName = resolved.modName;
+      }
+
+      if (mirrors.length === 0 && downloadUrl) {
+        let hostLabel = '直连 CDN';
+        try {
+          hostLabel = new URL(downloadUrl).hostname;
+        } catch {
+          // ignore
+        }
+        mirrors = [{ name: hostLabel, shortName: hostLabel, url: downloadUrl }];
+      }
+
+      if (mirrors.length === 0) {
+        throw new Error('该 Mod 未提供直接下载链接。');
+      }
+
+      const dlCacheDir = path.join(this.userDataDir, 'downloads');
+      const safeFile = `${sanitizeSegment(item.fullName || modName)}_${sanitizeSegment(versionNum)}.zip`;
+      const destZip = path.join(dlCacheDir, safeFile);
+
+      const dlResult = await downloadFileAccelerated({
+        mirrors,
+        destPath: destZip,
+        threads: configuredThreads,
+        enableMultiThread,
+        enableCdnRace,
+        signal: abortController.signal,
+        onProgress: (info) => {
+          task.downloadedBytes = info.downloadedBytes;
+          task.totalBytes = info.totalBytes || task.totalBytes;
+          task.speedBytesPerSec = info.speedBytesPerSec;
+          task.threads = info.threads;
+          task.resumedBytes = info.resumedBytes;
+          task.cdnNode = info.cdnNode;
+          task.chunkBitmap = info.chunkBitmap;
+          task.progress =
+            info.totalBytes > 0
+              ? Math.min(99, Math.round((info.downloadedBytes / info.totalBytes) * 100))
+              : 45;
+          task.message = info.phaseMessage;
+          this.emitTask(task);
+        },
+      });
+
+      const avgMBps = (dlResult.avgSpeedBytesPerSec / (1024 * 1024)).toFixed(2);
+      const resumeDetail =
+        dlResult.resumedBytes > 0
+          ? `，断点续传 ${(dlResult.resumedBytes / (1024 * 1024)).toFixed(1)} MB`
+          : '';
+      this.addLog(
+        'info',
+        `下载完成：${modName} (${dlResult.threadsUsed} 线程 / ${dlResult.chunksCount} 分片)`,
+        `优选节点 ${dlResult.selectedMirror} · 均速 ${avgMBps} MB/s${resumeDetail}`
+      );
+
+      task.status = 'extracting';
+      task.progress = 100;
+      task.speedBytesPerSec = 0;
+      task.message = '正在智能解析目录结构并入库...';
+      this.emitTask(task);
+
+      const isBepInExPack = /bepinexpack/i.test(item.fullName || item.name);
+      const installed = await this.installLocalMod(gameId, destZip, {
+        name: modName,
+        fullName: item.fullName,
+        version: versionNum,
+        author: item.author,
+        description: item.description || item.summary,
+        source: item.source,
+        sourceId: item.id,
+        sourceUrl: item.packageUrl,
+        nexusModId: item.nexusModId,
+        nexusDomain: item.nexusDomain,
+        iconUrl: item.iconUrl,
+        categories: item.categories,
+        dependencies: deps,
+        targetSubdirOverride:
+          options.forceTargetSubdir !== undefined
+            ? options.forceTargetSubdir
+            : isBepInExPack
+              ? ''
+              : undefined,
+        isFramework: options.isFramework ?? isBepInExPack,
+      });
+
+      if (
+        options.installDependencies &&
+        item.source === 'thunderstore' &&
+        deps.length > 0
+      ) {
+        const installedNames = new Set(
+          (this.state.modsByGame[gameId] ?? []).map((m) => (m.fullName || m.name).toLowerCase())
+        );
+
+        for (const depStr of deps.slice(0, 6)) {
+          const parts = depStr.split('-');
+          if (parts.length < 3) continue;
+          const depFullName = parts.slice(0, -1).join('-').toLowerCase();
+          if (installedNames.has(depFullName)) continue;
+
+          try {
+            const depMatch = await this.online.findThunderstorePackageByDep(
+              game.thunderstoreCommunity || '',
+              depStr
+            );
+            if (depMatch) {
+              const depIsFramework = /bepinexpack/i.test(depMatch.item.fullName);
+              await this.installOnlineMod(gameId, depMatch.item, {
+                versionNumber: depMatch.version.versionNumber,
+                installDependencies: false,
+                forceTargetSubdir: depIsFramework ? '' : undefined,
+                isFramework: depIsFramework,
+              });
+              installedNames.add(depFullName);
+            }
+          } catch {
+            this.addLog('warn', `前置依赖 ${depStr} 自动安装跳过`, '可在已安装页点击“一键补齐前置”重试');
+          }
+        }
+      }
+
+      this.retryJobs.delete(taskId);
+      task.status = 'completed';
+      task.progress = 100;
+      task.canRetry = false;
+      task.message = `一键安装完成 · ${dlResult.threadsUsed} 线程 (${avgMBps} MB/s)`;
+      this.emitTask(task);
+      return installed;
+    } catch (err) {
+      task.status = 'error';
+      task.speedBytesPerSec = 0;
+      task.error = err instanceof Error ? err.message : String(err);
+      task.message = '安装未完成（可断点续传）';
+      task.canRetry = true;
+      // Preserve retry job referencing the SAME taskId & destination path so .starpart + .starmeta.json resume seamlessly!
+      this.retryJobs.set(taskId, () =>
+        this.installOnlineMod(gameId, item, {
+          ...options,
+          mirrors: mirrors.length > 0 ? mirrors : options.mirrors,
+          reuseTaskId: taskId,
+        })
+      );
+      this.emitTask(task);
+      this.addLog('error', `在线安装未完成：${modName}`, task.error);
+      this.emitState();
+      throw err;
+    } finally {
+      this.activeDownloads.delete(taskId);
+    }
+  }
+
+  async installDirectUrl(gameId: string, url: string, customName?: string): Promise<InstalledMod> {
+    const trimmed = url.trim();
+    if (trimmed.toLowerCase().startsWith('nxm://')) {
+      return this.installFromNxmUrl(trimmed, gameId);
+    }
+
+    const parsedUrl = new URL(trimmed);
+    const guessName =
+      customName?.trim() ||
+      decodeURIComponent(path.basename(parsedUrl.pathname, path.extname(parsedUrl.pathname))) ||
+      'Remote_Mod';
+
+    const syntheticItem: OnlineModItem = {
+      id: `url_${crypto.createHash('md5').update(trimmed).digest('hex').slice(0, 10)}`,
+      source: 'custom-url',
+      name: guessName,
+      fullName: guessName,
+      author: parsedUrl.hostname,
+      summary: `直接从 ${parsedUrl.hostname} 下载安装`,
+      description: `来源链接：${trimmed}`,
+      version: '1.0.0',
+      downloads: 0,
+      rating: 0,
+      categories: ['直链安装'],
+      packageUrl: trimmed,
+      downloadUrl: trimmed,
+      updatedAt: new Date().toISOString(),
+      dependencies: [],
+    };
+    return this.installOnlineMod(gameId, syntheticItem, { installDependencies: false });
+  }
+
+  // ==================== Mod Toggles, Load Order, Delete ====================
+
+  toggleMod(gameId: string, modId: string, enabled?: boolean): void {
+    const game = this.getGameOrThrow(gameId);
+    const profile = this.getActiveProfile(game);
+    const currentlyEnabled = profile.enabledModIds.includes(modId);
+    const next = enabled !== undefined ? enabled : !currentlyEnabled;
+
+    if (next && !currentlyEnabled) {
+      profile.enabledModIds.push(modId);
+      if (!profile.loadOrder.includes(modId)) {
+        profile.loadOrder.push(modId);
+      }
+    } else if (!next && currentlyEnabled) {
+      profile.enabledModIds = profile.enabledModIds.filter((id) => id !== modId);
+    }
+
+    profile.updatedAt = new Date().toISOString();
+    game.hasPendingChanges = true;
+    this.emitState();
+  }
+
+  setAllModsEnabled(gameId: string, enabled: boolean): void {
+    const game = this.getGameOrThrow(gameId);
+    const profile = this.getActiveProfile(game);
+    const mods = this.state.modsByGame[gameId] ?? [];
+
+    if (enabled) {
+      profile.enabledModIds = mods.map((m) => m.id);
+      for (const m of mods) {
+        if (!profile.loadOrder.includes(m.id)) {
+          profile.loadOrder.push(m.id);
+        }
+      }
+    } else {
+      profile.enabledModIds = [];
+    }
+
+    profile.updatedAt = new Date().toISOString();
+    game.hasPendingChanges = true;
+    this.addLog('info', `${game.name}：已${enabled ? '全部启用' : '全部禁用'} Mod`);
+    this.emitState();
+  }
+
+  reorderLoadOrder(gameId: string, orderedModIds: string[]): void {
+    const game = this.getGameOrThrow(gameId);
+    const profile = this.getActiveProfile(game);
+    profile.loadOrder = orderedModIds;
+    profile.updatedAt = new Date().toISOString();
+    game.hasPendingChanges = true;
+    this.emitState();
+  }
+
+  removeMod(gameId: string, modId: string): void {
+    const game = this.getGameOrThrow(gameId);
+    const mods = this.state.modsByGame[gameId] ?? [];
+    const target = mods.find((m) => m.id === modId);
+    if (!target) return;
+
+    this.state.modsByGame[gameId] = mods.filter((m) => m.id !== modId);
+    for (const p of game.profiles) {
+      p.enabledModIds = p.enabledModIds.filter((id) => id !== modId);
+      p.loadOrder = p.loadOrder.filter((id) => id !== modId);
+    }
+
+    const stagingDir = this.getModStagingDir(gameId, modId);
+    if (fs.existsSync(stagingDir)) {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+
+    game.hasPendingChanges = true;
+    this.addLog('warn', `已卸载 Mod：${target.name}`);
+    this.emitState();
+  }
+
+  // ==================== Safe Non-Destructive Deploy & Purge ====================
+
+  purgeGame(gameId: string): { removedCount: number; restoredCount: number } {
+    const game = this.getGameOrThrow(gameId);
+    const deployed = this.state.deployedByGame[gameId] ?? [];
+    const backupRoot = this.getBackupDir(gameId);
+
+    let removedCount = 0;
+    let restoredCount = 0;
+
+    if (game.installPath && fs.existsSync(game.installPath)) {
+      for (const rec of deployed) {
+        const targetAbs = path.join(game.installPath, rec.relativePath);
+        try {
+          if (fs.existsSync(targetAbs) || fs.lstatSync(targetAbs).isSymbolicLink()) {
+            fs.unlinkSync(targetAbs);
+            removedCount++;
+          }
+        } catch {
+          // absent
+        }
+
+        if (rec.hadOriginalBackup) {
+          const backupAbs = path.join(backupRoot, rec.relativePath);
+          if (fs.existsSync(backupAbs)) {
+            fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
+            fs.copyFileSync(backupAbs, targetAbs);
+            fs.unlinkSync(backupAbs);
+            restoredCount++;
+          }
+        }
+        removeEmptyParentDirs(path.dirname(targetAbs), game.installPath);
+      }
+    }
+
+    this.state.deployedByGame[gameId] = [];
+    game.hasPendingChanges = (this.getActiveProfile(game).enabledModIds.length ?? 0) > 0;
+    this.addLog(
+      'info',
+      `已纯净还原：${game.name}`,
+      `清理 ${removedCount} 个 Mod 文件，恢复 ${restoredCount} 个原版备份`
+    );
+    this.emitState();
+    return { removedCount, restoredCount };
+  }
+
+  async deployGame(gameId: string): Promise<DeployResult> {
+    const game = this.getGameOrThrow(gameId);
+    if (!game.installPath || !fs.existsSync(game.installPath)) {
+      throw new Error('游戏安装目录尚未配置或不存在，请先指定游戏目录或创建本地测试沙盒。');
+    }
+
+    const { removedCount, restoredCount } = this.purgeGame(gameId);
+
+    const profile = this.getActiveProfile(game);
+    const mods = this.state.modsByGame[gameId] ?? [];
+    const modMap = new Map(mods.map((m) => [m.id, m]));
+    const enabledSet = new Set(profile.enabledModIds);
+
+    const orderedEnabled: InstalledMod[] = [];
+    const seen = new Set<string>();
+    for (const id of profile.loadOrder) {
+      const m = modMap.get(id);
+      if (m && enabledSet.has(id) && !seen.has(id)) {
+        orderedEnabled.push(m);
+        seen.add(id);
+      }
+    }
+    for (const id of profile.enabledModIds) {
+      const m = modMap.get(id);
+      if (m && !seen.has(id)) {
+        orderedEnabled.push(m);
+        seen.add(id);
+      }
+    }
+
+    const backupRoot = this.getBackupDir(gameId);
+    const deployedMap = new Map<string, DeployedFileRecord>();
+    let fallbackUsed = false;
+    let effectiveMethod: DeployMethod = game.deployMethod;
+    const warnings: string[] = [];
+
+    for (const mod of orderedEnabled) {
+      const modFilesRoot = path.join(this.getModStagingDir(gameId, mod.id), 'files');
+      if (!fs.existsSync(modFilesRoot)) {
+        warnings.push(`找不到 Mod "${mod.name}" 的暂存文件，已跳过。`);
+        continue;
+      }
+
+      for (const rel of mod.files) {
+        const srcAbs = path.join(modFilesRoot, rel.replace(/\\/g, '/'));
+        if (!fs.existsSync(srcAbs)) continue;
+
+        // Respect per-mod target directory override!
+        const targetRel = resolveModFileTargetPath(mod, rel);
+        const destAbs = path.join(game.installPath, targetRel);
+        fs.mkdirSync(path.dirname(destAbs), { recursive: true });
+
+        const prevRec = deployedMap.get(targetRel.toLowerCase());
+        let hadOriginalBackup = prevRec?.hadOriginalBackup ?? false;
+
+        if (!prevRec && fs.existsSync(destAbs)) {
+          const backupAbs = path.join(backupRoot, targetRel);
+          fs.mkdirSync(path.dirname(backupAbs), { recursive: true });
+          if (!fs.existsSync(backupAbs)) {
+            fs.copyFileSync(destAbs, backupAbs);
+          }
+          hadOriginalBackup = true;
+        }
+
+        try {
+          if (fs.existsSync(destAbs) || fs.lstatSync(destAbs).isSymbolicLink()) {
+            fs.unlinkSync(destAbs);
+          }
+        } catch {
+          // not present
+        }
+
+        let methodUsed: DeployMethod = game.deployMethod;
+        if (game.deployMethod === 'hardlink') {
+          try {
+            fs.linkSync(srcAbs, destAbs);
+          } catch {
+            fs.copyFileSync(srcAbs, destAbs);
+            methodUsed = 'copy';
+            fallbackUsed = true;
+            effectiveMethod = 'copy';
+          }
+        } else if (game.deployMethod === 'symlink') {
+          try {
+            fs.symlinkSync(srcAbs, destAbs, 'file');
+          } catch {
+            try {
+              fs.linkSync(srcAbs, destAbs);
+              methodUsed = 'hardlink';
+              fallbackUsed = true;
+              effectiveMethod = 'hardlink';
+            } catch {
+              fs.copyFileSync(srcAbs, destAbs);
+              methodUsed = 'copy';
+              fallbackUsed = true;
+              effectiveMethod = 'copy';
+            }
+          }
+        } else {
+          fs.copyFileSync(srcAbs, destAbs);
+        }
+
+        deployedMap.set(targetRel.toLowerCase(), {
+          relativePath: targetRel,
+          modId: mod.id,
+          method: methodUsed,
+          hadOriginalBackup,
+        });
+      }
+    }
+
+    if (fallbackUsed) {
+      warnings.push('检测到跨盘符或系统权限限制，部分文件已自动安全回退为备份复制模式。');
+    }
+
+    const finalRecords = Array.from(deployedMap.values());
+    this.state.deployedByGame[gameId] = finalRecords;
+    game.hasPendingChanges = false;
+    game.lastDeployedAt = new Date().toISOString();
+
+    this.addLog(
+      'success',
+      `部署成功：${game.name}`,
+      `共部署 ${finalRecords.length} 个文件（方案：${profile.name}）`
+    );
+    this.emitState();
+
+    return {
+      deployedCount: finalRecords.length,
+      restoredCount,
+      removedCount,
+      methodUsed: effectiveMethod,
+      fallbackUsed,
+      warnings,
+    };
+  }
+
+  // ==================== Profiles ====================
+
+  createProfile(gameId: string, name: string, cloneFromId?: string): GameProfile {
+    const game = this.getGameOrThrow(gameId);
+    const now = new Date().toISOString();
+    const source = cloneFromId ? game.profiles.find((p) => p.id === cloneFromId) : undefined;
+
+    const profile: GameProfile = {
+      id: uid('prof'),
+      name: name.trim() || `方案 ${game.profiles.length + 1}`,
+      description: source ? `复制自「${source.name}」` : '新建独立配置方案',
+      enabledModIds: source ? [...source.enabledModIds] : [],
+      loadOrder: source ? [...source.loadOrder] : (this.state.modsByGame[gameId] ?? []).map((m) => m.id),
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    game.profiles.push(profile);
+    game.activeProfileId = profile.id;
+    game.hasPendingChanges = true;
+    this.addLog('info', `新建方案：${profile.name}（${game.name}）`);
+    this.emitState();
+    return profile;
+  }
+
+  switchProfile(gameId: string, profileId: string): void {
+    const game = this.getGameOrThrow(gameId);
+    const target = game.profiles.find((p) => p.id === profileId);
+    if (!target) throw new Error('目标配置方案不存在');
+    if (game.activeProfileId === profileId) return;
+
+    game.activeProfileId = profileId;
+    game.hasPendingChanges = true;
+    this.addLog('info', `已切换配置方案：${target.name}`, '点击“部署生效”即可应用到游戏目录');
+    this.emitState();
+  }
+
+  deleteProfile(gameId: string, profileId: string): void {
+    const game = this.getGameOrThrow(gameId);
+    if (game.profiles.length <= 1) {
+      throw new Error('至少需要保留一个配置方案');
+    }
+    game.profiles = game.profiles.filter((p) => p.id !== profileId);
+    if (game.activeProfileId === profileId) {
+      game.activeProfileId = game.profiles[0].id;
+      game.hasPendingChanges = true;
+    }
+    this.emitState();
+  }
+
+  exportProfileJson(gameId: string, profileId?: string): string {
+    const game = this.getGameOrThrow(gameId);
+    const profile =
+      (profileId ? game.profiles.find((p) => p.id === profileId) : undefined) ??
+      this.getActiveProfile(game);
+    const mods = this.state.modsByGame[gameId] ?? [];
+    const modMap = new Map(mods.map((m) => [m.id, m]));
+
+    return JSON.stringify(
+      {
+        format: 'star-modmanager-profile-v1',
+        exportedAt: new Date().toISOString(),
+        gameName: game.name,
+        engine: game.engine,
+        thunderstoreCommunity: game.thunderstoreCommunity,
+        profileName: profile.name,
+        mods: profile.loadOrder
+          .filter((id) => modMap.has(id))
+          .map((id) => {
+            const m = modMap.get(id)!;
+            return {
+              name: m.name,
+              fullName: m.fullName,
+              version: m.version,
+              source: m.source,
+              targetSubdirOverride: m.targetSubdirOverride,
+              enabled: profile.enabledModIds.includes(id),
+            };
+          }),
+      },
+      null,
+      2
+    );
+  }
+
+  // ==================== Launch Game & Settings ====================
+
+  launchGame(gameId: string): {
+    launched: boolean;
+    command: string;
+    launchMode: 'steam' | 'exe';
+    steamUrl?: string;
+    needsDesktopApp?: boolean;
+    note?: string;
+  } {
+    const game = this.getGameOrThrow(gameId);
+    if (!game.installPath || !fs.existsSync(game.installPath)) {
+      throw new Error('游戏目录未配置，请先指定游戏安装目录或创建本地测试沙盒。');
+    }
+
+    const isScriptExtender = /(skse|sfse|f4se|nvse|obse|smapi|stardewmoddingapi|modloader)/i.test(
+      game.executablePath || ''
+    );
+    const isSteamGame = Boolean(
+      game.steamAppId &&
+        /^\d+$/.test(game.steamAppId) &&
+        !game.isSandbox &&
+        !isScriptExtender &&
+        (game.storeSource === 'steam' || /steamapps/i.test(game.installPath))
+    );
+
+    // Steam games: launch through Steam protocol / steam.exe -applaunch so Steam wakes up automatically
+    // and handles DRM, cloud saves, overlay, and BepInEx/doorstop hooks cleanly on the visible desktop!
+    if (isSteamGame) {
+      const steamUrl = `steam://rungameid/${game.steamAppId}`;
+      const args = game.launchArgs ? game.launchArgs.split(/\s+/).filter(Boolean) : [];
+
+      let launchedViaSteamExe = false;
+      if (this.isElectron) {
+        const steamExe = findSteamExecutable();
+        if (steamExe && args.length > 0) {
+          const child = spawn(steamExe, ['-applaunch', game.steamAppId!, ...args], {
+            detached: true,
+            windowsHide: false,
+            stdio: 'ignore',
+          });
+          child.unref();
+          launchedViaSteamExe = true;
+        }
+      }
+
+      this.addLog('success', `通过 Steam 启动游戏：${game.name}`, steamUrl);
+      this.emitState();
+      return {
+        launched: true,
+        command: steamUrl,
+        launchMode: 'steam',
+        steamUrl: launchedViaSteamExe ? undefined : steamUrl,
+      };
+    }
+
+    if (!game.executablePath) {
+      throw new Error('未配置启动程序路径，请在游戏设置中指定 .exe 或启动脚本。');
+    }
+    const exeAbs = path.isAbsolute(game.executablePath)
+      ? game.executablePath
+      : path.join(game.installPath, game.executablePath);
+
+    if (!fs.existsSync(exeAbs)) {
+      throw new Error(`找不到启动文件：${exeAbs}`);
+    }
+
+    // In browser preview mode hosted by background dev server, spawning a local GUI .exe
+    // directly would attach to a non-interactive background desktop (audio only, no visible window).
+    if (!this.isElectron && !game.isSandbox) {
+      const note =
+        '浏览器预览服务运行在后台进程中，直接拉起本地 .exe 会出现“只有声音无画面”。请双击项目根目录的「启动_Star_Modmanager.bat」以独立桌面端启动游戏！';
+      this.addLog('warn', `需在桌面端启动本地游戏：${game.name}`, exeAbs);
+      this.emitState();
+      return {
+        launched: false,
+        command: exeAbs,
+        launchMode: 'exe',
+        needsDesktopApp: true,
+        note,
+      };
+    }
+
+    const args = game.launchArgs ? game.launchArgs.split(/\s+/).filter(Boolean) : [];
+    const isScript = /\.(bat|cmd)$/i.test(exeAbs);
+    const workDir = path.dirname(exeAbs) || game.installPath;
+    const launchedAt = Date.now();
+    const child = isScript
+      ? spawn('cmd.exe', ['/c', 'start', '""', exeAbs, ...args], {
+          cwd: workDir,
+          detached: true,
+          windowsHide: false,
+          stdio: 'ignore',
+        })
+      : spawn(exeAbs, args, {
+          cwd: workDir,
+          detached: false,
+          windowsHide: false,
+          stdio: 'ignore',
+        });
+
+    if (isScript) {
+      child.unref();
+    } else {
+      // Real-time crash watchdog: detect rapid non-zero exit codes (e.g. 0xC0000005 / 0xC0000135)
+      child.on('exit', (code) => {
+        const elapsed = Date.now() - launchedAt;
+        if (typeof code === 'number' && code !== 0 && elapsed < 25_000) {
+          const alert = decodeProcessExitCode(game.id, game.name, code, elapsed);
+          this.addLog('error', `检测到异常闪退：${alert.title}`, alert.explanation);
+          this.emitState();
+          this.hooks.onProcessCrash?.(alert);
+        }
+      });
+    }
+
+    this.addLog('success', `已启动游戏：${game.name}`, exeAbs);
+    this.emitState();
+    return { launched: true, command: exeAbs, launchMode: 'exe' };
+  }
+
+  // ==================== Crash Diagnostics & 50/50 Binary Search ====================
+
+  runPreflightCheck(gameId: string): PreflightReport {
+    const game = this.getGameOrThrow(gameId);
+    const mods = this.state.modsByGame[gameId] ?? [];
+    const deployed = this.state.deployedByGame[gameId] ?? [];
+    const frameworks = this.checkFrameworksForGame(gameId);
+    return runLaunchPreflight(game, mods, deployed, frameworks);
+  }
+
+  discoverCrashLogs(gameId: string): DiscoveredCrashLog[] {
+    const game = this.getGameOrThrow(gameId);
+    return discoverCrashLogsForGame(game);
+  }
+
+  analyzeCrashLogFile(gameId: string, filePath: string): CrashLogAnalysis {
+    this.getGameOrThrow(gameId);
+    if (!fs.existsSync(filePath)) {
+      throw new Error(`崩溃日志文件不存在：${filePath}`);
+    }
+    const stat = fs.statSync(filePath);
+    const content = fs.readFileSync(filePath, 'utf-8');
+    const mods = this.state.modsByGame[gameId] ?? [];
+    return analyzeCrashLogContent(content, mods, {
+      fileName: path.basename(filePath),
+      filePath,
+      fileModifiedAt: stat.mtime.toISOString(),
+    });
+  }
+
+  analyzeCrashLogText(gameId: string, rawText: string, label = '粘贴的崩溃日志'): CrashLogAnalysis {
+    this.getGameOrThrow(gameId);
+    const mods = this.state.modsByGame[gameId] ?? [];
+    return analyzeCrashLogContent(rawText, mods, { fileName: label });
+  }
+
+  generateSampleCrashLog(gameId: string): CrashLogAnalysis {
+    const game = this.getGameOrThrow(gameId);
+    if (!game.installPath || !fs.existsSync(game.installPath)) {
+      this.createSandboxForGame(gameId);
+    }
+    const mods = this.state.modsByGame[gameId] ?? [];
+    const targetMod = mods.find((m) => !m.isFramework) ?? mods[0];
+    const suspectName = targetMod?.name ?? 'Starlight HUD Overhaul';
+    const suspectDll =
+      targetMod?.files.find((f) => /\.dll$/i.test(f))?.split('/').pop() ?? 'StarlightHUD.dll';
+
+    const logDir = path.join(game.installPath, 'BepInEx');
+    fs.mkdirSync(logDir, { recursive: true });
+    const logPath = path.join(logDir, 'LogOutput.log');
+
+    const sampleText = [
+      `[Message:   BepInEx] BepInEx 5.4.21.0 - ${game.name}`,
+      `[Info   :   BepInEx] Running under Unity v2022.3.9.15351836`,
+      `[Info   :   BepInEx] Loading [${suspectName} ${targetMod?.version ?? '2.1.0'}]`,
+      `[Warning:   BepInEx] Dependency check for [${suspectName}]: verifying HarmonyX hooks`,
+      `[Error  : Unity Log] MissingMethodException: Method not found: void HUDManager.UpdateRadarScale(float)`,
+      `  at ${suspectDll.replace(/\.dll$/i, '')}.Patches.HUDPatch.Postfix (HUDManager __instance) [0x0001c]`,
+      `  at (wrapper dynamic-method) HUDManager.DMD<HUDManager::Update>(HUDManager)`,
+      `[Error  :   BepInEx] HarmonyLib.HarmonyException: Patching exception in method HUDManager::Update from assembly ${suspectDll}`,
+      `[Fatal  :   BepInEx] Unhandled exception occurred while initializing [${suspectName}] — Game process aborted (0xE0434352)`,
+    ].join('\n');
+
+    fs.writeFileSync(logPath, sampleText, 'utf-8');
+    this.addLog('info', `已生成模拟崩溃日志：BepInEx/LogOutput.log`, logPath);
+    this.emitState();
+    return this.analyzeCrashLogFile(gameId, logPath);
+  }
+
+  getBisectSession(gameId: string): BisectSession | null {
+    return this.state.bisectByGame?.[gameId] ?? null;
+  }
+
+  async startBisectSession(gameId: string): Promise<BisectSession> {
+    const game = this.getGameOrThrow(gameId);
+    const profile = this.getActiveProfile(game);
+    const mods = this.state.modsByGame[gameId] ?? [];
+    const modMap = new Map(mods.map((m) => [m.id, m]));
+
+    const originalEnabled = profile.enabledModIds.filter((id) => modMap.has(id));
+    const locked = originalEnabled.filter((id) => modMap.get(id)?.isFramework);
+    const suspects = originalEnabled.filter((id) => !modMap.get(id)?.isFramework);
+
+    if (suspects.length < 2) {
+      throw new Error('当前已启用的非框架 Mod 少于 2 个，无需使用 50/50 二分法排查。');
+    }
+
+    const mid = Math.ceil(suspects.length / 2);
+    const testingHalf = suspects.slice(0, mid);
+    const benchHalf = suspects.slice(mid);
+
+    const session: BisectSession = {
+      gameId,
+      startedAt: new Date().toISOString(),
+      round: 1,
+      estimatedMaxRounds: Math.max(1, Math.ceil(Math.log2(suspects.length))),
+      originalEnabledModIds: [...originalEnabled],
+      lockedModIds: locked,
+      suspectPoolIds: suspects,
+      testingHalfIds: testingHalf,
+      benchHalfIds: benchHalf,
+      status: 'testing',
+      history: [],
+    };
+
+    if (!this.state.bisectByGame) this.state.bisectByGame = {};
+    this.state.bisectByGame[gameId] = session;
+
+    // Apply locked + first half and deploy if game directory exists
+    profile.enabledModIds = [...locked, ...testingHalf];
+    profile.updatedAt = new Date().toISOString();
+    game.hasPendingChanges = true;
+    this.addLog(
+      'info',
+      `已启动 50/50 二分法排查（${game.name}）`,
+      `嫌疑池 ${suspects.length} 个 Mod，预计最多 ${session.estimatedMaxRounds} 轮定位`
+    );
+
+    if (game.installPath && fs.existsSync(game.installPath)) {
+      await this.deployGame(gameId);
+    } else {
+      this.emitState();
+    }
+
+    return session;
+  }
+
+  async stepBisectSession(
+    gameId: string,
+    outcome: 'crashed' | 'healthy'
+  ): Promise<BisectSession> {
+    const game = this.getGameOrThrow(gameId);
+    const session = this.state.bisectByGame?.[gameId];
+    if (!session || session.status !== 'testing') {
+      throw new Error('当前没有进行中的 50/50 二分排查会话。');
+    }
+
+    const nextPool =
+      outcome === 'crashed' ? [...session.testingHalfIds] : [...session.benchHalfIds];
+
+    session.history.push({
+      round: session.round,
+      testedCount: session.testingHalfIds.length,
+      outcome,
+      remainingCount: nextPool.length,
+    });
+
+    const profile = this.getActiveProfile(game);
+
+    if (nextPool.length <= 1) {
+      session.suspectPoolIds = nextPool;
+      session.testingHalfIds = nextPool;
+      session.benchHalfIds = [];
+      session.status = nextPool.length === 1 ? 'found' : 'inconclusive';
+      session.culpritModId = nextPool[0];
+      this.addLog(
+        'success',
+        `50/50 二分排查完成`,
+        session.culpritModId
+          ? `已锁定疑似崩溃 Mod`
+          : '未能单一锁定（可能为多 Mod 组合冲突）'
+      );
+      this.emitState();
+      return session;
+    }
+
+    const mid = Math.ceil(nextPool.length / 2);
+    session.round += 1;
+    session.suspectPoolIds = nextPool;
+    session.testingHalfIds = nextPool.slice(0, mid);
+    session.benchHalfIds = nextPool.slice(mid);
+
+    profile.enabledModIds = [...session.lockedModIds, ...session.testingHalfIds];
+    profile.updatedAt = new Date().toISOString();
+    game.hasPendingChanges = true;
+
+    if (game.installPath && fs.existsSync(game.installPath)) {
+      await this.deployGame(gameId);
+    } else {
+      this.emitState();
+    }
+
+    return session;
+  }
+
+  async finishBisectSession(
+    gameId: string,
+    action: 'disable-culprit' | 'restore-all'
+  ): Promise<void> {
+    const game = this.getGameOrThrow(gameId);
+    const session = this.state.bisectByGame?.[gameId];
+    if (!session) return;
+
+    const profile = this.getActiveProfile(game);
+    if (action === 'disable-culprit' && session.culpritModId) {
+      profile.enabledModIds = session.originalEnabledModIds.filter(
+        (id) => id !== session.culpritModId
+      );
+      this.addLog('success', '已禁用锁定的崩溃 Mod 并恢复其余 Mod');
+    } else {
+      profile.enabledModIds = [...session.originalEnabledModIds];
+      this.addLog('info', '已结束 50/50 排查并恢复原始启用状态');
+    }
+
+    delete this.state.bisectByGame![gameId];
+    profile.updatedAt = new Date().toISOString();
+    game.hasPendingChanges = true;
+
+    if (game.installPath && fs.existsSync(game.installPath)) {
+      await this.deployGame(gameId);
+    } else {
+      this.emitState();
+    }
+  }
+
+  updateSettings(patch: Partial<AppSettings>): AppSettings {
+    Object.assign(this.state.settings, patch);
+    if (patch.stagingRoot) {
+      fs.mkdirSync(patch.stagingRoot, { recursive: true });
+    }
+    setCloudflarePreferredConfig(
+      Boolean(this.state.settings.cfPreferredEnabled),
+      this.state.settings.cfPreferredIp || ''
+    );
+    setDohConfig(
+      Boolean(this.state.settings.dohEnabled),
+      this.state.settings.dohProvider || 'alidns',
+      this.state.settings.dohCustomUrl || ''
+    );
+    this.addLog('info', '已保存系统设置');
+    this.emitState();
+    return this.state.settings;
+  }
+
+  async testDohResolution(
+    provider?: import('../../shared/types').DohProviderId,
+    customUrl?: string
+  ) {
+    return testDohProvider(
+      provider || this.state.settings.dohProvider || 'alidns',
+      customUrl !== undefined ? customUrl : this.state.settings.dohCustomUrl,
+      this.state.settings.cfPreferredEnabled ? this.state.settings.cfPreferredIp : undefined
+    );
+  }
+
+  async testDownloadEngine() {
+    const dlDir = path.join(this.userDataDir, 'downloads');
+    fs.mkdirSync(dlDir, { recursive: true });
+    return testAcceleratedDownloadEngine(
+      dlDir,
+      this.state.settings.downloadThreads ?? 8,
+      this.state.settings.downloadMultiThreadEnabled !== false,
+      this.state.settings.downloadCdnRaceEnabled !== false
+    );
+  }
+
+  async runCloudflareOptimizer() {
+    const results = await runCloudflareSpeedTest((p) => {
+      this.hooks.onCfTestProgress?.(p);
+    });
+    if (results[0]) {
+      this.addLog(
+        'success',
+        `Cloudflare 优选测速完成：${results[0].ip}`,
+        `${results[0].coloLabel} · ${results[0].latencyMs}ms · ${results[0].speedMBps} MB/s`
+      );
+      this.emitState();
+    }
+    return results;
+  }
+
+  async testCloudflareNexus(ip?: string) {
+    return testNexusViaCloudflareIp(ip);
+  }
+
+  getCloudflareHostsText(ip: string): string {
+    return generateCloudflareHostsText(ip);
+  }
+
+  getModStagingPath(gameId: string, modId: string): string {
+    return path.join(this.getModStagingDir(gameId, modId), 'files');
+  }
+}

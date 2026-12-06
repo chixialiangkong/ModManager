@@ -1,0 +1,98 @@
+{
+  "name": "star-modmanager",
+  "version": "1.0.0",
+  "author": "Star_Modmanager",
+  "description": "Star_Modmanager — 通用多游戏沉浸式 Mod 管理器，支持在线浏览与一键安全安装",
+  "main": "dist-electron/main.cjs",
+  "scripts": {
+    "dev": "concurrently -k \"npm run dev:renderer\" \"npm run dev:electron\"",
+    "dev:renderer": "vite",
+    "dev:electron": "node scripts/build-electron.mjs --watch",
+    "build:electron": "node scripts/build-electron.mjs",
+    "build": "vite build && npm run build:electron",
+    "pack:exe": "npm run build && electron-builder --win",
+    "start": "npm run build && electron .",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "build": {
+    "appId": "com.star.modmanager",
+    "productName": "Star_Modmanager",
+    "copyright": "Copyright © 2026 Star_Modmanager",
+    "asar": true,
+    "npmRebuild": false,
+    "electronDist": "node_modules/electron/dist",
+    "compression": "normal",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*.cjs",
+      "build/icon.ico",
+      "build/icon.png",
+      "!node_modules/**/*"
+    ],
+    "protocols": [
+      {
+        "name": "Nexus Mods Protocol",
+        "schemes": [
+          "nxm"
+        ]
+      }
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "executableName": "Star_Modmanager",
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "${productName}-${version}-Portable.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Star_Modmanager",
+      "artifactName": "${productName}-Setup-${version}.${ext}"
+    }
+  },
+  "dependencies": {
+    "adm-zip": "^0.5.16",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "sonner": "^2.0.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.4",
+    "@types/adm-zip": "^0.5.7",
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "concurrently": "^9.1.2",
+    "electron": "^35.1.5",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.25.2",
+    "tailwindcss": "^4.1.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.2"
+  }
+}
