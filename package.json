@@ -10,10 +10,11 @@
     "dev:electron": "node scripts/build-electron.mjs --watch",
     "build:electron": "node scripts/build-electron.mjs",
     "build": "vite build && npm run build:electron",
-    "pack:exe": "npm run build && electron-builder --win",
+    "pack:exe": "npm run build && electron-builder --win --publish never",
     "start": "npm run build && electron .",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:update": "node --test scripts/update.test.mjs"
   },
   "build": {
     "appId": "com.star.modmanager",

@@ -364,12 +364,19 @@ export class ModEngine {
   private retryJobs = new Map<string, () => Promise<InstalledMod | null>>();
   private runningGames = new Map<string, Set<number>>();
   private pendingInstalls = new Map<string, PendingInstallContext>();
+  private appVersion: string;
 
-  constructor(userDataDir: string, isElectron: boolean, hooks: ModEngineHooks = {}) {
+  constructor(
+    userDataDir: string,
+    isElectron: boolean,
+    hooks: ModEngineHooks = {},
+    appVersion = '1.0.0'
+  ) {
     fs.mkdirSync(userDataDir, { recursive: true });
     this.userDataDir = fs.realpathSync(userDataDir);
     this.isElectron = isElectron;
     this.hooks = hooks;
+    this.appVersion = appVersion || '1.0.0';
     this.stateFile = path.join(this.userDataDir, 'star-modmanager-state.json');
     this.translator = new TranslatorService(this.userDataDir);
     this.online = new OnlineSourcesService(this.userDataDir, this.translator);
@@ -568,7 +575,7 @@ export class ModEngine {
       settings: this.state.settings,
       logs: this.state.logs,
       isElectron: this.isElectron,
-      appVersion: '1.0.0',
+      appVersion: this.appVersion,
     };
   }
 
