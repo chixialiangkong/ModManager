@@ -25,6 +25,17 @@ export interface AcceleratedDownloadOptions {
   headers?: Record<string, string>;
   signal?: AbortSignal;
   onProgress?: (info: ChunkProgressInfo) => void;
+  /** 内部使用：单线程升级为多线程分片续传时，避免再次回退到单线程形成递归 */
+  __noSingleStream?: boolean;
+  /** 内部使用：单线程下载时已确认服务端支持 Range，直接把该信息交给分片引擎，跳过重复探测 */
+  __forcedProbe?: {
+    mirror: DownloadMirror;
+    finalUrl: string;
+    totalBytes: number;
+    etag?: string;
+    lastModified?: string;
+    latencyMs?: number;
+  };
 }
 
 export interface AcceleratedDownloadResult {
@@ -382,7 +393,14 @@ async function singleStreamResumableDownload(
   destPath: string,
   headers: Record<string, string>,
   signal: AbortSignal | undefined,
-  onProgress?: (info: ChunkProgressInfo) => void
+  onProgress?: (info: ChunkProgressInfo) => void,
+  upgrade?: {
+    threads: number;
+    enableMultiThread: boolean;
+    minSplitSizeBytes: number;
+    mirrors: DownloadMirror[];
+    enableCdnRace: boolean;
+  }
 ): Promise<AcceleratedDownloadResult> {
   const t0 = Date.now();
   const partPath = `${destPath}.starpart`;
@@ -390,7 +408,8 @@ async function singleStreamResumableDownload(
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
 
   const primary = rankedMirrors[0];
-  const acceptRanges = primary?.acceptRanges ?? false;
+  const probeAcceptRanges = primary?.acceptRanges ?? false;
+  let saw206 = false;
   let totalBytes = primary?.totalBytes ?? 0;
   const cdnNode = primary ? formatNodeTag(primary) : fallbackMirror.shortName || '直连节点';
   const latencyMs = primary?.latencyMs ?? 0;
@@ -401,7 +420,7 @@ async function singleStreamResumableDownload(
     fs.rmSync(metaPath, { force: true });
   }
   let existingBytes = 0;
-  if (acceptRanges && fs.existsSync(partPath)) {
+  if (fs.existsSync(partPath)) {
     const st = fs.statSync(partPath);
     if (st.size > 0 && (totalBytes === 0 || st.size < totalBytes)) {
       existingBytes = st.size;
@@ -415,7 +434,7 @@ async function singleStreamResumableDownload(
         resumedBytes: totalBytes,
         threadsUsed: 1,
         chunksCount: 1,
-        rangeSupported: acceptRanges,
+        rangeSupported: probeAcceptRanges,
         selectedMirror: cdnNode,
         latencyMs,
         elapsedMs: Math.max(1, Date.now() - t0),
@@ -436,7 +455,7 @@ async function singleStreamResumableDownload(
   for (let attempt = 0; attempt < 3; attempt++) {
     const targetUrl = urlList[attempt % urlList.length];
     const reqHeaders: Record<string, string> = { ...headers };
-    const useResume = acceptRanges && downloaded > 0;
+    const useResume = downloaded > 0;
     if (useResume) {
       reqHeaders.Range = `bytes=${downloaded}-`;
     }
@@ -454,10 +473,65 @@ async function singleStreamResumableDownload(
       }
 
       let appendMode = false;
-      if (useResume && res.status === 206) {
-        appendMode = true;
+      if (res.status === 206) {
+        saw206 = true;
+        const rangeStart = parseContentRangeStart(res.headers.get('content-range'));
+        const expectedStart = downloaded;
+        if (useResume) {
+          if (rangeStart !== null && rangeStart !== expectedStart) {
+            // 服务端没按请求的起点返回：丢弃这次响应并从头下载，避免把错误的字节拼到断点后面
+            try {
+              await res.body.cancel();
+            } catch {
+              // ignore
+            }
+            downloaded = 0;
+            throw new Error(`断点续传起始偏移不匹配 (${rangeStart} != ${expectedStart})，改为重新下载`);
+          }
+          appendMode = true;
+        } else if (rangeStart !== null && rangeStart !== 0) {
+          try {
+            await res.body.cancel();
+          } catch {
+            // ignore
+          }
+          throw new Error(`服务端返回的 Range 起点不是 0（${rangeStart}），无法作为完整文件使用`);
+        }
         const rangeTotal = parseContentRangeTotal(res.headers.get('content-range'));
         if (rangeTotal > 0) totalBytes = rangeTotal;
+
+        // 已确认服务端支持 Range，并且已有断点前缀、文件达到分片阈值、允许多线程：
+        // 立刻升级为多线程分片续传，从已下载字节继续，不重下已有部分。
+        if (
+          upgrade &&
+          upgrade.enableMultiThread &&
+          upgrade.threads > 1 &&
+          downloaded > 0 &&
+          totalBytes >= upgrade.minSplitSizeBytes
+        ) {
+          try {
+            await res.body.cancel();
+          } catch {
+            // ignore
+          }
+          return await escalateSingleStreamToSegmented({
+            destPath,
+            partPath,
+            metaPath,
+            totalBytes,
+            prefixBytes: downloaded,
+            threads: upgrade.threads,
+            mirrors: upgrade.mirrors,
+            enableCdnRace: upgrade.enableCdnRace,
+            minSplitSizeBytes: upgrade.minSplitSizeBytes,
+            headers,
+            signal,
+            onProgress,
+            finalUrl: targetUrl,
+            etag: res.headers.get('etag') || undefined,
+            lastModified: res.headers.get('last-modified') || undefined,
+          });
+        }
       } else {
         // Server ignored Range or fresh download: restart from byte 0
         downloaded = 0;
@@ -513,6 +587,11 @@ async function singleStreamResumableDownload(
         });
       }
 
+      // 流正常结束但字节数不足（Content-Range 声明的总长 / 探测到的总长）：判定不完整并进入续传重试
+      if (totalBytes > 0 && downloaded < totalBytes) {
+        throw new Error(`下载不完整（${downloaded}/${totalBytes} 字节），准备断点续传`);
+      }
+
       // Done! Atomic rename to final destination
       const finalSize = totalBytes || downloaded;
       fs.rmSync(destPath, { force: true });
@@ -539,7 +618,7 @@ async function singleStreamResumableDownload(
         resumedBytes: initialResumed,
         threadsUsed: 1,
         chunksCount: 1,
-        rangeSupported: acceptRanges,
+        rangeSupported: probeAcceptRanges,
         selectedMirror: cdnNode,
         latencyMs,
         elapsedMs,
@@ -560,6 +639,104 @@ async function singleStreamResumableDownload(
 /**
  * Native aria2-inspired Multi-Threaded Range Chunked Downloader + Persistent Breakpoint Resume + CDN Mirror Racer.
  */
+/**
+ * 单线程下载中途被截断 / 已确认服务端支持 Range 时，把已下载的前缀字节转成 206 分片检查点，
+ * 交给多线程分片引擎续传剩余部分（不重下已有字节）。
+ */
+async function escalateSingleStreamToSegmented(params: {
+  destPath: string;
+  partPath: string;
+  metaPath: string;
+  totalBytes: number;
+  prefixBytes: number;
+  threads: number;
+  mirrors: DownloadMirror[];
+  enableCdnRace: boolean;
+  minSplitSizeBytes: number;
+  headers: Record<string, string>;
+  signal?: AbortSignal;
+  onProgress?: (info: ChunkProgressInfo) => void;
+  finalUrl: string;
+  etag?: string;
+  lastModified?: string;
+}): Promise<AcceleratedDownloadResult> {
+  const {
+    destPath, partPath, metaPath, totalBytes, prefixBytes, threads, mirrors, enableCdnRace,
+    minSplitSizeBytes, headers, signal, onProgress, finalUrl, etag, lastModified,
+  } = params;
+  const prefix = Math.max(0, Math.min(prefixBytes, totalBytes));
+  if (prefix <= 0 || !fs.existsSync(partPath)) {
+    throw new Error('升级多线程分片续传失败：没有可用的已下载数据');
+  }
+  if (fs.statSync(partPath).size < prefix) {
+    throw new Error('升级多线程分片续传失败：临时文件长度不足');
+  }
+
+  const pieceSize = computePieceSize(totalBytes, threads);
+  const pieces = buildPieces(totalBytes, pieceSize);
+  for (const p of pieces) {
+    const len = p.end - p.start + 1;
+    if (p.end < prefix) {
+      p.written = len;
+      p.done = true;
+    } else if (p.start < prefix) {
+      p.written = prefix - p.start;
+      p.done = false;
+    }
+  }
+
+  // 把 .starpart 补齐到总长度：保留已下载前缀，其余由分片线程写入
+  const fh = await fs.promises.open(partPath, 'r+');
+  try {
+    await fh.truncate(totalBytes);
+  } finally {
+    await fh.close();
+  }
+
+  safeWriteMeta(metaPath, {
+    version: 1,
+    primaryUrl: finalUrl,
+    totalBytes,
+    etag,
+    lastModified,
+    pieceSize,
+    pieces,
+    updatedAt: Date.now(),
+  });
+
+  onProgress?.({
+    downloadedBytes: prefix,
+    totalBytes,
+    speedBytesPerSec: 0,
+    threads,
+    chunksCount: pieces.length,
+    resumedBytes: prefix,
+    cdnNode: '多线程分片续传',
+    chunkBitmap: buildChunkBitmap(pieces, 16),
+    phaseMessage: `已确认支持 Range：从 ${(prefix / 1024 / 1024).toFixed(1)} MB 处升级为 ${threads} 线程分片续传`,
+  });
+
+  return downloadFileAccelerated({
+    mirrors,
+    destPath,
+    threads,
+    enableMultiThread: true,
+    enableCdnRace,
+    minSplitSizeBytes,
+    headers,
+    signal,
+    onProgress,
+    __noSingleStream: true,
+    __forcedProbe: {
+      mirror: mirrors[0],
+      finalUrl,
+      totalBytes,
+      etag,
+      lastModified,
+    },
+  });
+}
+
 export async function downloadFileAccelerated(
   options: AcceleratedDownloadOptions
 ): Promise<AcceleratedDownloadResult> {
@@ -600,7 +777,24 @@ export async function downloadFileAccelerated(
   });
 
   // Step 1: Race mirrors & detect HTTP 206 Range support + total size + ETag
-  const rankedMirrors = await raceDownloadMirrors(mirrors, baseHeaders, enableCdnRace, signal);
+  const forcedProbe = options.__forcedProbe;
+  const rankedMirrors: MirrorProbeResult[] = forcedProbe
+    ? [
+        {
+          mirror: forcedProbe.mirror,
+          finalUrl: forcedProbe.finalUrl,
+          ok: true,
+          status: 206,
+          acceptRanges: true,
+          totalBytes: forcedProbe.totalBytes,
+          etag: forcedProbe.etag,
+          lastModified: forcedProbe.lastModified,
+          latencyMs: forcedProbe.latencyMs ?? 1,
+          probeSpeedBps: 0,
+          scoreMs: 1,
+        },
+      ]
+    : await raceDownloadMirrors(mirrors, baseHeaders, enableCdnRace, signal);
   const primary = rankedMirrors[0];
 
   // Fallback to single-stream (with resume if supported) when probe failed, server doesn't support Range,
@@ -612,13 +806,17 @@ export async function downloadFileAccelerated(
     !primary.acceptRanges ||
     primary.totalBytes < minSplitSizeBytes
   ) {
+    if (options.__noSingleStream) {
+      throw new Error('多线程分片续传不可用：服务端未确认支持 HTTP Range');
+    }
     return singleStreamResumableDownload(
       rankedMirrors,
       mirrors[0],
       destPath,
       baseHeaders,
       signal,
-      onProgress
+      onProgress,
+      { threads, enableMultiThread, minSplitSizeBytes, mirrors, enableCdnRace }
     );
   }
 
