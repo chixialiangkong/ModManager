@@ -134,6 +134,7 @@ interface PersistedState {
 
 export interface ModEngineHooks {
   onDownloadUpdate?: (task: DownloadTask) => void;
+  onDownloadRemoved?: (taskId: string) => void;
   onStateChange?: (state: AppStatePayload) => void;
   onProcessCrash?: (alert: ProcessCrashAlert) => void;
   onCfTestProgress?: (progress: import('../../shared/types').CloudflareTestProgress) => void;
@@ -576,6 +577,48 @@ export class ModEngine {
     return Array.from(this.tasks.values()).sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     );
+  }
+
+  /**
+   * 清理下载队列里已经结束的任务（失败 / 已完成 / 全部可见任务）。
+   * 用户填好 API Key 或装完 Mod 之后，右上角的红色「N 失败」徽章可以一键消掉。
+   * 正在下载/解压/部署中的任务永远不会被清掉。
+   */
+  clearDownloadTasks(options: {
+    scope?: 'error' | 'finished' | 'all';
+    taskIds?: string[];
+  } = {}): { removedIds: string[]; removedCount: number } {
+    const scope = options.scope ?? 'error';
+    const wanted = options.taskIds && options.taskIds.length > 0 ? new Set(options.taskIds) : null;
+    const removable = (task: DownloadTask): boolean => {
+      if (task.status === 'downloading' || task.status === 'extracting' || task.status === 'deploying') {
+        return false;
+      }
+      if (scope === 'all') return true;
+      if (scope === 'error') return task.status === 'error';
+      return task.status === 'error' || task.status === 'completed';
+    };
+
+    const removedIds: string[] = [];
+    for (const [id, task] of Array.from(this.tasks.entries())) {
+      if (wanted && !wanted.has(id)) continue;
+      if (!removable(task)) continue;
+      this.tasks.delete(id);
+      this.retryJobs.delete(id);
+      this.activeDownloads.delete(id);
+      removedIds.push(id);
+      this.hooks.onDownloadRemoved?.(id);
+    }
+    return { removedIds, removedCount: removedIds.length };
+  }
+
+  /** 用户填好 Nexus API Key 后，自动清掉所有因缺 Key 而失败的任务，避免红点长期残留 */
+  private clearMissingKeyTasks(): number {
+    const ids = Array.from(this.tasks.values())
+      .filter((t) => t.status === 'error' && t.errorKind === 'missing-nexus-key')
+      .map((t) => t.id);
+    if (ids.length === 0) return 0;
+    return this.clearDownloadTasks({ scope: 'error', taskIds: ids }).removedCount;
   }
 
   private getGameOrThrow(gameId: string): GameConfig {
@@ -4668,6 +4711,10 @@ export class ModEngine {
       }
     }
     Object.assign(this.state.settings, patch);
+    // 填好新的 Nexus API Key 后，自动清理「缺少 API Key」导致的旧失败任务（红点不再残留）
+    if (typeof patch.nexusApiKey === 'string' && patch.nexusApiKey.trim()) {
+      this.clearMissingKeyTasks();
+    }
     setCloudflarePreferredConfig(
       Boolean(this.state.settings.cfPreferredEnabled),
       this.state.settings.cfPreferredIp || ''

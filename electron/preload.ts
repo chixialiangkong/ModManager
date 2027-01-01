@@ -13,6 +13,7 @@ import type {
   DohProviderId,
   DownloadEngineTestResult,
   DownloadTask,
+  DownloadTaskClearScope,
   EnginePreset,
   FrameworkStatusItem,
   FsBrowseResult,
@@ -46,6 +47,11 @@ export interface StarAPI {
   // Core state
   getState: () => Promise<AppStatePayload>;
   getTasks: () => Promise<DownloadTask[]>;
+  clearDownloadTasks: (options?: {
+    scope?: DownloadTaskClearScope;
+    taskIds?: string[];
+  }) => Promise<{ removedIds: string[]; removedCount: number }>;
+  onDownloadRemoved: (cb: (taskId: string) => void) => () => void;
 
   // Game library
   addGame: (input: {
@@ -252,6 +258,12 @@ const api: StarAPI = {
 
   getState: () => ipcRenderer.invoke('state:get'),
   getTasks: () => ipcRenderer.invoke('tasks:get'),
+  clearDownloadTasks: (options) => ipcRenderer.invoke('tasks:clear', options),
+  onDownloadRemoved: (cb) => {
+    const handler = (_: Electron.IpcRendererEvent, taskId: string) => cb(taskId);
+    ipcRenderer.on('event:downloadRemoved', handler);
+    return () => ipcRenderer.removeListener('event:downloadRemoved', handler);
+  },
 
   addGame: (input) => ipcRenderer.invoke('game:add', input),
   scanInstalledGames: () => ipcRenderer.invoke('game:scan'),

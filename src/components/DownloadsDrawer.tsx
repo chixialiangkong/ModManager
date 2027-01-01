@@ -23,6 +23,7 @@ interface DownloadsDrawerProps {
   open: boolean;
   tasks: DownloadTask[];
   onClose: () => void;
+  onClearTasks?: (scope: 'error' | 'finished' | 'all', taskIds?: string[]) => void;
   onGoSettings?: () => void;
   onOpenExternal?: (url: string) => void;
   onOpenNexusWindow?: (url: string, modTitle?: string) => void;
@@ -40,6 +41,7 @@ export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({
   open,
   tasks,
   onClose,
+  onClearTasks,
   onGoSettings,
   onOpenExternal,
   onOpenNexusWindow,
@@ -48,6 +50,9 @@ export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   if (!open) return null;
+
+  const failedCount = tasks.filter((t) => t.status === 'error').length;
+  const completedCount = tasks.filter((t) => t.status === 'completed').length;
 
   const handlePause = async (taskId: string) => {
     setBusyIds((prev) => ({ ...prev, [taskId]: true }));
@@ -103,14 +108,36 @@ export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({
             <Download className="w-4 h-4 text-[#0D0D0D]" />
             <h2 className="text-[15px] font-bold text-[#0D0D0D]">下载与多线程安装队列</h2>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭下载队列"
-            className="p-1.5 rounded-full text-[#71717A] hover:text-[#0D0D0D] hover:bg-[#F4F4F5] cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            {onClearTasks && failedCount > 0 && (
+              <button
+                type="button"
+                onClick={() => onClearTasks('error')}
+                className="btn-tactile h-7 px-2.5 rounded-full bg-[#FFF1F2] hover:bg-[#FFE4E6] border border-[#FECDD3] text-[#E11D48] text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+                <span className="tabular-nums">清空失败 {failedCount}</span>
+              </button>
+            )}
+            {onClearTasks && completedCount > 0 && (
+              <button
+                type="button"
+                onClick={() => onClearTasks('finished')}
+                className="btn-tactile h-7 px-2.5 rounded-full bg-white hover:bg-[#F4F4F5] border border-[#E4E4E7] text-[#52525B] text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+              >
+                <Check className="w-3 h-3" />
+                <span className="tabular-nums">清空已完成 {completedCount}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="关闭下载队列"
+              className="p-1.5 rounded-full text-[#71717A] hover:text-[#0D0D0D] hover:bg-[#F4F4F5] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-2.5 bg-[#FAFAFB]">
@@ -184,6 +211,17 @@ export const DownloadsDrawer: React.FC<DownloadsDrawerProps> = ({
                       )}
                       {task.status === 'error' && (
                         <XCircle className="w-4 h-4 text-[#E11D48] shrink-0" />
+                      )}
+                      {(task.status === 'error' || task.status === 'completed') && onClearTasks && (
+                        <button
+                          type="button"
+                          onClick={() => onClearTasks('all', [task.id])}
+                          title="从队列中移除该任务"
+                          aria-label="从队列中移除该任务"
+                          className="h-6 w-6 rounded-full text-[#A1A1AA] hover:text-[#E11D48] hover:bg-[#FFF1F2] flex items-center justify-center cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
                       )}
                     </div>
                   </div>
