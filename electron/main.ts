@@ -184,6 +184,11 @@ function registerIpcHandlers(): void {
   // State & Tasks
   ipcMain.handle('state:get', () => engine.getState());
   ipcMain.handle('tasks:get', () => engine.getTasks());
+  ipcMain.handle('tasks:clear', (_e, options) =>
+    engine.clearDownloadTasks(
+      options as { scope?: 'error' | 'finished' | 'all'; taskIds?: string[] } | undefined
+    )
+  );
 
   // Games
   ipcMain.handle('game:add', (_e, input) => engine.addGame(input));
@@ -444,6 +449,11 @@ if (!gotLock) {
       onDownloadUpdate: (task) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('event:download', task);
+        }
+      },
+      onDownloadRemoved: (taskId) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('event:downloadRemoved', taskId);
         }
       },
       onProcessCrash: (alert) => {

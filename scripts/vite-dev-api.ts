@@ -42,6 +42,7 @@ export function starDevApiPlugin(): Plugin {
       engine = new ModEngine(dataDir, false, {
         onStateChange: (state: AppStatePayload) => broadcast('state', state),
         onDownloadUpdate: (task: DownloadTask) => broadcast('download', task),
+        onDownloadRemoved: (taskId: string) => broadcast('downloadRemoved', taskId),
         onProcessCrash: (alert: ProcessCrashAlert) => broadcast('crash', alert),
         onCfTestProgress: (progress) => broadcast('cfProgress', progress),
         onInstallPrompt: (prompt) => broadcast('installPrompt', prompt),
@@ -100,6 +101,11 @@ export function starDevApiPlugin(): Plugin {
               break;
             case 'getTasks':
               result = eng.getTasks();
+              break;
+            case 'clearDownloadTasks':
+              result = eng.clearDownloadTasks(
+                args[0] as { scope?: 'error' | 'finished' | 'all'; taskIds?: string[] } | undefined
+              );
               break;
             case 'addGame':
               result = eng.addGame(args[0] as Parameters<ModEngine['addGame']>[0]);

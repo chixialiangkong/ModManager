@@ -17,6 +17,7 @@ interface TitleBarProps {
   tasks: DownloadTask[];
   onToggleDownloads: () => void;
   onOpenStaging: () => void;
+  onClearFailedDownloads?: () => void;
 }
 
 export const StarEmblem: React.FC<{ className?: string }> = ({ className = 'w-4 h-4' }) => (
@@ -34,6 +35,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   tasks,
   onToggleDownloads,
   onOpenStaging,
+  onClearFailedDownloads,
 }) => {
   const [maximized, setMaximized] = useState(false);
   const inElectron = isElectronEnv();
@@ -125,6 +127,18 @@ export const TitleBar: React.FC<TitleBarProps> = ({
               <span className="font-semibold">待点击</span>
             )}
         </button>
+
+        {failedDownloads.length > 0 && onClearFailedDownloads && (
+          <button
+            type="button"
+            onClick={onClearFailedDownloads}
+            title={`清空 ${failedDownloads.length} 个失败任务（正在下载的任务不受影响）`}
+            aria-label="清空失败任务"
+            className="btn-tactile h-7 w-7 rounded-full text-[#E11D48] bg-white border border-[#FECDD3] hover:bg-[#FFE4E6] flex items-center justify-center cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        )}
 
         {inElectron && (
           <div className="flex items-center ml-1 pl-1.5 border-l border-[#E5E7EB]">

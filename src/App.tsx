@@ -120,6 +120,10 @@ export const App: React.FC = () => {
       });
     });
 
+    const unsubDownloadRemoved = starApi.onDownloadRemoved((taskId) => {
+      setTasks((prev) => prev.filter((t) => t.id !== taskId));
+    });
+
     // Real end-to-end nxm:// automatic download & install!
     const unsubNxm = starApi.onNxmIncoming((ev) => {
       setDownloadsOpen(true);
@@ -183,6 +187,7 @@ export const App: React.FC = () => {
     return () => {
       unsubState();
       unsubDownload();
+      unsubDownloadRemoved();
       unsubNxm();
       unsubCrash();
       unsubInstallPrompt();
@@ -815,6 +820,25 @@ export const App: React.FC = () => {
     }
   };
 
+  // 一键清理下载队列里的失败 / 已完成记录（右上角红色「N 失败」徽章的清除入口）
+  const handleClearDownloadTasks = useCallback(
+    async (scope: 'error' | 'finished' | 'all', taskIds?: string[]) => {
+      try {
+        const res = await starApi.clearDownloadTasks({ scope, taskIds });
+        if (res.removedIds.length > 0) {
+          const removed = new Set(res.removedIds);
+          setTasks((prev) => prev.filter((t) => !removed.has(t.id)));
+          toast.success(`已清空 ${res.removedCount} 条下载任务记录`);
+        } else {
+          toast.info('没有可清理的记录（正在下载的任务不会被清除）');
+        }
+      } catch (err) {
+        toast.error(`清空下载记录失败：${cleanErrorMessage(err)}`);
+      }
+    },
+    []
+  );
+
   if (!appState || !activeGame) {
     return (
       <div className="h-screen w-screen bg-white flex items-center justify-center text-[#71717A] text-sm">
@@ -841,6 +865,7 @@ export const App: React.FC = () => {
         tasks={tasks}
         onToggleDownloads={() => setDownloadsOpen((v) => !v)}
         onOpenStaging={() => starApi.openPath(appState.settings.stagingRoot)}
+        onClearFailedDownloads={() => handleClearDownloadTasks('error')}
       />
 
       {/* Main Launcher Shell */}
@@ -1067,6 +1092,7 @@ export const App: React.FC = () => {
         open={downloadsOpen}
         tasks={tasks}
         onClose={() => setDownloadsOpen(false)}
+        onClearTasks={handleClearDownloadTasks}
         onGoSettings={() => {
           setDownloadsOpen(false);
           setActiveTab('settings');

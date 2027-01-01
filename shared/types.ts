@@ -326,6 +326,8 @@ export interface DownloadTask {
   createdAt: string;
 }
 
+export type DownloadTaskClearScope = 'error' | 'finished' | 'all';
+
 export interface ActivityLogEntry {
   id: string;
   timestamp: string;
