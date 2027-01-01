@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search,
   ArrowUp,
@@ -21,6 +21,7 @@ import {
   Sparkles,
   Check,
   CheckSquare,
+  FileText,
 } from 'lucide-react';
 import type {
   ConflictEntry,
@@ -31,6 +32,7 @@ import type {
   ModUpdateInfo,
 } from '@shared/types';
 import { ENGINE_PRESETS } from '@shared/types';
+import { toast } from 'sonner';
 import {
   formatBytes,
   getModConflictSummary,
@@ -62,6 +64,9 @@ interface InstalledModsViewProps {
   onUpdateMod: (update: ModUpdateInfo) => void;
   onUpdateAllMods: () => void;
   onSetModTargetSubdir: (modId: string, targetSubdir: string | null) => Promise<void>;
+  onRefreshDescription: (
+    modId: string
+  ) => Promise<{ found: boolean; description: string; sourceFile?: string }>;
 }
 
 type FilterMode = 'all' | 'enabled' | 'disabled' | 'conflicts' | 'updates';
@@ -91,6 +96,7 @@ export const InstalledModsView: React.FC<InstalledModsViewProps> = ({
   onUpdateMod,
   onUpdateAllMods,
   onSetModTargetSubdir,
+  onRefreshDescription,
 }) => {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<FilterMode>('all');
@@ -101,6 +107,8 @@ export const InstalledModsView: React.FC<InstalledModsViewProps> = ({
   const [batchMode, setBatchMode] = useState(false);
   const [batchSelectedIds, setBatchSelectedIds] = useState<Set<string>>(new Set());
   const [batchDeleting, setBatchDeleting] = useState(false);
+  const [refreshingDescription, setRefreshingDescription] = useState(false);
+  const autoDescriptionTriedRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     setConfirmDeleteId(null);
@@ -201,6 +209,58 @@ export const InstalledModsView: React.FC<InstalledModsViewProps> = ({
       setCustomSubdirInput(selectedMod.targetSubdirOverride ?? '');
     }
   }, [selectedMod?.id, selectedMod?.targetSubdirOverride]);
+
+  // 说明文件里带「怎么装 / 怎么卸 / 更新日志」这类噪音小节时，也自动重读成精简摘要
+  const DESCRIPTION_NOISE_RE =
+    /【(怎么装|怎么卸|安装|卸载|删除|更新日志|更新内容|和上一版|改动|前置|依赖|注意)/;
+
+  const descriptionLooksGeneric = (mod: InstalledMod): boolean => {
+    const text = (mod.description || '').trim();
+    return (
+      !text ||
+      text.startsWith('从本地压缩包或目录导入') ||
+      text === '暂无简介' ||
+      DESCRIPTION_NOISE_RE.test(text)
+    );
+  };
+
+  // 老版本导入的 Mod 没有记录简介：打开详情面板时自动从 说明.txt / README 补读一次
+  useEffect(() => {
+    if (!selectedMod) return;
+    if (!descriptionLooksGeneric(selectedMod)) return;
+    if (autoDescriptionTriedRef.current.has(selectedMod.id)) return;
+    autoDescriptionTriedRef.current.add(selectedMod.id);
+    let cancelled = false;
+    onRefreshDescription(selectedMod.id)
+      .then((res) => {
+        if (!cancelled && res.found) toast.success('已自动读取 Mod 说明');
+      })
+      .catch(() => {
+        // 没有说明文件或读取失败时静默
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedMod?.id]);
+
+  const handleRefreshDescription = async () => {
+    if (!selectedMod) return;
+    setRefreshingDescription(true);
+    try {
+      const res = await onRefreshDescription(selectedMod.id);
+      if (res.found) {
+        toast.success('已更新 Mod 说明', {
+          description: res.sourceFile ? `来源：${res.sourceFile}` : undefined,
+        });
+      } else {
+        toast.info('该 Mod 文件夹里没有找到 说明.txt / 简介.txt / README.md');
+      }
+    } catch (err) {
+      toast.error(`读取说明失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setRefreshingDescription(false);
+    }
+  };
 
   const selectedModConflicts = useMemo(() => {
     if (!selectedMod) return [];
@@ -751,8 +811,24 @@ export const InstalledModsView: React.FC<InstalledModsViewProps> = ({
 
           <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
             <div>
-              <h4 className="text-[12px] font-semibold text-[#71717A] mb-1.5">简介</h4>
-              <p className="text-[13px] text-[#3F3F46] leading-relaxed">
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <h4 className="text-[12px] font-semibold text-[#71717A]">简介</h4>
+                <button
+                  type="button"
+                  onClick={handleRefreshDescription}
+                  disabled={refreshingDescription}
+                  title="从 Mod 文件夹里的 说明.txt / 简介.txt / README.md 重新读取"
+                  className="text-[11px] text-[#2563EB] hover:underline font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  {refreshingDescription ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <FileText className="w-3 h-3" />
+                  )}
+                  <span>{refreshingDescription ? '读取中...' : '读取说明文件'}</span>
+                </button>
+              </div>
+              <p className="text-[13px] text-[#3F3F46] leading-relaxed whitespace-pre-wrap break-words">
                 {selectedMod.description}
               </p>
             </div>
@@ -762,7 +838,7 @@ export const InstalledModsView: React.FC<InstalledModsViewProps> = ({
               <div className="flex items-center justify-between gap-2">
                 <h4 className="text-[12.5px] font-semibold text-[#0D0D0D] flex items-center gap-1.5">
                   <FolderInput className="w-3.5 h-3.5 text-[#52525B]" />
-                  <span>部署目标目录（指定生效路径）</span>
+                  <span>部署目标目录（可选 · 默认自动识别）</span>
                 </h4>
                 {selectedMod.targetSubdirOverride !== undefined &&
                   selectedMod.targetSubdirOverride !== null && (
@@ -777,22 +853,75 @@ export const InstalledModsView: React.FC<InstalledModsViewProps> = ({
                   )}
               </div>
 
+              {(() => {
+                const autoTarget = selectedMod.autoBaseSubdir ?? '';
+                const isAuto =
+                  selectedMod.targetSubdirOverride === undefined ||
+                  selectedMod.targetSubdirOverride === null;
+                const effective = isAuto ? autoTarget : selectedMod.targetSubdirOverride ?? '';
+                return (
+                  <div
+                    className={`rounded-xl px-2.5 py-1.5 text-[11.5px] leading-relaxed border ${
+                      isAuto
+                        ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#047857]'
+                        : 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <Check className="w-3 h-3 shrink-0" />
+                      <span>
+                        {isAuto ? '已自动归位，无需手动设置：' : '当前手动指定：'}
+                      </span>
+                      <span className="font-mono-data font-semibold break-all">
+                        {effective ? `${effective}/` : '游戏根目录 (/)'}
+                      </span>
+                    </div>
+                    {selectedMod.autoRouteNote && (
+                      <div className="mt-0.5 text-[10.5px] opacity-80 break-words">
+                        {selectedMod.autoRouteNote}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               <div className="flex flex-wrap gap-1.5">
                 {enginePreset.quickTargetDirs.map((preset) => {
-                  const isCurrent = selectedMod.targetSubdirOverride === preset.subdir;
+                  const norm = (v?: string | null) =>
+                    (v ?? '').split('\\').join('/').replace(/^\/+|\/+$/g, '').toLowerCase();
+                  const autoBase = norm(selectedMod.autoBaseSubdir);
+                  const presetDir = norm(preset.subdir);
+                  const isOverridden =
+                    selectedMod.targetSubdirOverride !== undefined &&
+                    selectedMod.targetSubdirOverride !== null;
+                  const isCurrent = isOverridden && norm(selectedMod.targetSubdirOverride) === presetDir;
+                  const isAutoTarget = !isOverridden && presetDir === autoBase;
                   return (
                     <button
                       key={preset.label}
                       type="button"
                       disabled={savingTargetDir}
-                      onClick={() => handleApplyTargetSubdir(selectedMod.id, preset.subdir)}
+                      title={
+                        presetDir === autoBase
+                          ? '与自动识别结果一致，保持自动即可'
+                          : `强制改为 ${preset.subdir || '游戏根目录'}`
+                      }
+                      onClick={() =>
+                        handleApplyTargetSubdir(
+                          selectedMod.id,
+                          presetDir === autoBase ? null : preset.subdir
+                        )
+                      }
                       className={`btn-tactile px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer border ${
                         isCurrent
                           ? 'bg-[#0D0D0D] border-[#0D0D0D] text-white'
-                          : 'bg-[#F4F4F5] border-transparent text-[#52525B] hover:text-[#0D0D0D] hover:bg-[#E4E4E7]'
+                          : isAutoTarget
+                            ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#047857]'
+                            : 'bg-[#F4F4F5] border-transparent text-[#52525B] hover:text-[#0D0D0D] hover:bg-[#E4E4E7]'
                       }`}
                     >
                       {preset.label}
+                      {isAutoTarget ? ' · 自动' : ''}
                     </button>
                   );
                 })}
@@ -803,7 +932,7 @@ export const InstalledModsView: React.FC<InstalledModsViewProps> = ({
                   type="text"
                   value={customSubdirInput}
                   onChange={(e) => setCustomSubdirInput(e.target.value)}
-                  placeholder="自定义子目录（留空为游戏根目录）"
+                  placeholder="自定义子目录（留空 = 游戏根目录；自动识别时无需填写）"
                   className="flex-1 h-8 px-3 rounded-xl bg-[#F4F4F5] focus:bg-white border border-transparent focus:border-[#D4D4D8] font-mono-data text-[11.5px] text-[#0D0D0D] placeholder:text-[#9CA3AF]"
                 />
                 <button

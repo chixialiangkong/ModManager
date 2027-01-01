@@ -172,6 +172,9 @@ export function starDevApiPlugin(): Plugin {
                 args[2] as string | null
               );
               break;
+            case 'refreshModDescription':
+              result = eng.refreshModDescription(args[0] as string, args[1] as string);
+              break;
             case 'installFromNxmUrl':
               result = await eng.installFromNxmUrl(
                 args[0] as string,

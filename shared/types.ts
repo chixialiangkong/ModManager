@@ -56,6 +56,13 @@ export interface GameConfig {
   hasPendingChanges?: boolean;
   deploymentPurged?: boolean;
   lastDeployedAt?: string;
+  /** 最近一次通过本软件启动游戏的时间 */
+  lastLaunchAt?: string;
+  /** 最近一次检测到启动闪退的时间 / 退出码 */
+  lastCrashAt?: string;
+  lastCrashCode?: string;
+  /** 最近一次启动后稳定运行超过 45 秒（视为未崩溃）的时间 */
+  lastHealthyLaunchAt?: string;
   isSandbox?: boolean;
 }
 

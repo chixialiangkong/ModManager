@@ -771,6 +771,173 @@ export function inspectUnrealPakCompatibility(
 
 // ==================== 1. Setup Integrity & Pre-Launch Checker ====================
 
+/**
+ * Mod 部署结构 / 兼容性风险体检（静态）。
+ *
+ * 现有体检只验证「目录存在、运行库齐全、文件没丢」，于是刚塞进去的自制 Mod 即使资源包
+ * 与游戏版本不兼容，也会照样拿 100 分。这里补上真正会导致「读取中闪退」的结构性检查：
+ * - 0 字节残缺文件；
+ * - Witcher 3：mods 根目录散落文件、mods/<mod> 下没有 content/、文件夹命名非法；
+ * - Witcher 3：包含 .ws 脚本但未用 Script Merger 合并（读档闪退头号原因）；
+ * - Witcher 3：.bundle 资源包位置不符合 mods/<mod>/content/ 结构。
+ */
+export function inspectModDeploymentRisks(
+  game: GameConfig,
+  mods: InstalledMod[],
+  deployed: DeployedFileRecord[]
+): PreflightCheckItem[] {
+  const items: PreflightCheckItem[] = [];
+  if (!game.installPath || !fs.existsSync(game.installPath) || deployed.length === 0) return items;
+
+  const relOf = (rec: DeployedFileRecord): string => rec.relativePath.replace(/\\/g, '/');
+  const root = game.installPath;
+
+  const zeroByte = deployed.filter((rec) => {
+    try {
+      const stat = fs.statSync(path.join(root, rec.relativePath));
+      return stat.isFile() && stat.size === 0;
+    } catch {
+      return false;
+    }
+  });
+  if (zeroByte.length > 0) {
+    items.push({
+      id: 'mods-zero-byte-files',
+      category: 'mods',
+      title: `检测到 ${zeroByte.length} 个 0 字节部署文件`,
+      status: 'fail',
+      detail: `示例：${zeroByte.slice(0, 3).map((d) => d.relativePath).join('、')}`,
+      recommendation:
+        '0 字节文件通常是解压中断或杀毒软件拦截造成，游戏加载资源时会直接闪退，请重新部署或重新导入该 Mod。',
+      fixAction: 'deploy',
+    });
+  } else {
+    items.push({
+      id: 'mods-file-size-ok',
+      category: 'mods',
+      title: `部署文件大小校验通过（${deployed.length} 个文件均非空）`,
+      status: 'pass',
+      detail: '未发现 0 字节或缺损的已部署文件。',
+    });
+  }
+
+  const isWitcher =
+    /witcher|巫师/i.test(game.name) ||
+    /thewitcher3/i.test(game.installPath) ||
+    (game.nexusDomain || '').toLowerCase() === 'thewitcher3';
+  if (!isWitcher) return items;
+
+  const modsRootPrefix = 'mods/';
+  const inMods = deployed.map(relOf).filter((rel) => rel.toLowerCase().startsWith(modsRootPrefix));
+
+  const looseFiles = inMods.filter((rel) => !rel.slice(modsRootPrefix.length).includes('/'));
+  if (looseFiles.length > 0) {
+    items.push({
+      id: 'witcher-loose-files-in-mods-root',
+      category: 'mods',
+      title: `mods 根目录下有 ${looseFiles.length} 个散落文件（不在任何 Mod 文件夹内）`,
+      status: 'warn',
+      detail: `示例：${looseFiles.slice(0, 3).join('、')}`,
+      recommendation:
+        '《巫师3》只识别 mods/<Mod名>/content 结构；mods 根目录的说明.txt、图片等散落文件会被游戏扫描器忽略甚至干扰，建议从游戏目录删除或移入对应 Mod 文件夹。',
+      fixAction: 'deploy',
+    });
+  }
+
+  interface FolderStat {
+    files: number;
+    contentFiles: number;
+    scriptFiles: number;
+    bundlesOutsideContent: number;
+    badName: boolean;
+  }
+  const folders = new Map<string, FolderStat>();
+  for (const rel of inMods) {
+    const rest = rel.slice(modsRootPrefix.length);
+    const segments = rest.split('/');
+    const folder = segments[0];
+    if (!folder || segments.length < 2) continue;
+    const sub = segments.slice(1).join('/');
+    const stat = folders.get(folder) ?? {
+      files: 0,
+      contentFiles: 0,
+      scriptFiles: 0,
+      bundlesOutsideContent: 0,
+      badName: false,
+    };
+    stat.files += 1;
+    if (/^content\//i.test(sub)) stat.contentFiles += 1;
+    if (/\.ws$/i.test(sub)) stat.scriptFiles += 1;
+    if (/\.bundle$/i.test(sub) && !/^content\//i.test(sub)) stat.bundlesOutsideContent += 1;
+    if (!/^mod[a-z0-9_\-]+$/i.test(folder)) stat.badName = true;
+    folders.set(folder, stat);
+  }
+
+  const withoutContent = [...folders.entries()].filter(([, s]) => s.files > 0 && s.contentFiles === 0);
+  if (withoutContent.length > 0) {
+    items.push({
+      id: 'witcher-mod-folder-without-content',
+      category: 'mods',
+      title: `${withoutContent.length} 个 Mod 文件夹里没有 content/ 目录`,
+      status: 'warn',
+      detail: `涉及：${withoutContent.slice(0, 4).map(([n]) => `mods/${n}`).join('、')}`,
+      recommendation:
+        '《巫师3》Mod 必须是 mods/<Mod名>/content/... 结构；只有散装文件（txt 说明、图片或直接放 .bundle）时游戏会认为这是残缺 Mod，可能读取阶段崩溃。',
+    });
+  }
+
+  const bundlesOutside = [...folders.entries()].filter(([, s]) => s.bundlesOutsideContent > 0);
+  if (bundlesOutside.length > 0) {
+    items.push({
+      id: 'witcher-bundle-outside-content',
+      category: 'mods',
+      title: `${bundlesOutside.length} 个 Mod 的 .bundle 资源包不在 content/ 目录下`,
+      status: 'fail',
+      detail: `涉及：${bundlesOutside.slice(0, 4).map(([n]) => `mods/${n}`).join('、')}`,
+      recommendation:
+        'Witcher 3 只从 mods/<Mod名>/content/ 读取 .bundle；位置放错会在加载资源包时直接闪退。请把 content/ 整体放到 Mod 文件夹下。',
+    });
+  }
+
+  const scriptMods = [...folders.entries()].filter(([, s]) => s.scriptFiles > 0);
+  if (scriptMods.length > 0) {
+    items.push({
+      id: 'witcher-scripts-need-merge',
+      category: 'mods',
+      title: `${scriptMods.length} 个 Mod 包含 .ws 脚本（需要 Script Merger 合并）`,
+      status: scriptMods.length > 1 ? 'fail' : 'warn',
+      detail: `涉及：${scriptMods.slice(0, 4).map(([n, s]) => `mods/${n} (${s.scriptFiles} 个脚本)`).join('、')}`,
+      recommendation:
+        '脚本类 Mod 必须用 Script Merger 合并冲突脚本，否则进入游戏读取存档时会闪退；多个脚本 Mod 直接叠放几乎必崩。',
+    });
+  }
+
+  const badNames = [...folders.keys()].filter((name) => !/^mod[a-z0-9_\-]+$/i.test(name));
+  if (badNames.length > 0) {
+    items.push({
+      id: 'witcher-bad-mod-folder-name',
+      category: 'mods',
+      title: `${badNames.length} 个 Mod 文件夹命名不符合规范`,
+      status: 'warn',
+      detail: `涉及：${badNames.slice(0, 4).map((n) => `mods/${n}`).join('、')}`,
+      recommendation:
+        '《巫师3》只稳定加载 mod 开头的纯英文/数字文件夹（如 modBikiniWardrobe）；空格、中文或特殊字符可能导致 Mod 不被识别或加载异常。',
+    });
+  }
+
+  if (inMods.length > 0 && folders.size > 0 && withoutContent.length === 0 && bundlesOutside.length === 0) {
+    items.push({
+      id: 'witcher-structure-ok',
+      category: 'mods',
+      title: `Witcher 3 Mod 目录结构检查通过（${folders.size} 个 Mod）`,
+      status: 'pass',
+      detail: '所有已部署 Mod 均位于 mods/<Mod名>/content 结构下。',
+    });
+  }
+
+  return items;
+}
+
 export function runLaunchPreflight(
   game: GameConfig,
   mods: InstalledMod[],
@@ -1054,12 +1221,51 @@ export function runLaunchPreflight(
   const ueChecks = inspectUnrealPakCompatibility(game, mods, deployed, frameworks);
   items.push(...ueChecks);
 
+  // 7. 真实部署结构风险（0 字节、Witcher 3 mods 结构 / 脚本合并 / 资源包位置）
+  items.push(...inspectModDeploymentRisks(game, mods, deployed));
+
+  // 8. 崩溃历史 & 「新部署未验证」——静态体检不能替游戏做启动验证，这里必须如实说明
+  const lastCrashTs = game.lastCrashAt ? Date.parse(game.lastCrashAt) : 0;
+  const lastHealthyTs = game.lastHealthyLaunchAt ? Date.parse(game.lastHealthyLaunchAt) : 0;
+  const crashUnresolved = lastCrashTs > 0 && lastCrashTs > lastHealthyTs;
+  const lastDeployTs = game.lastDeployedAt ? Date.parse(game.lastDeployedAt) : 0;
+  const lastLaunchTs = game.lastLaunchAt ? Date.parse(game.lastLaunchAt) : 0;
+  const deployUntested = deployed.length > 0 && enabledCount > 0 && lastDeployTs > lastLaunchTs;
+
+  if (crashUnresolved) {
+    items.push({
+      id: 'mods-recent-crash-after-deploy',
+      category: 'mods',
+      title: `上次启动在加载阶段异常退出（${game.lastCrashCode || '非零退出码'}）`,
+      status: 'warn',
+      detail:
+        '体检只能验证目录、运行库、前置依赖与文件完整性，无法静态判断资源包版本或脚本是否兼容。刚部署过 Mod 后闪退时，不应把「体检通过」当作没问题。',
+      recommendation:
+        '请前往「崩溃诊断」用 50/50 二分法定位：先禁用最近新增的 Mod 再启动；能进游戏说明就是它，进不去继续对半排查。',
+    });
+  } else if (deployUntested) {
+    items.push({
+      id: 'mods-deploy-untested',
+      category: 'mods',
+      title: '本次新部署的 Mod 尚未经过启动验证',
+      status: 'warn',
+      detail:
+        '静态体检已通过目录 / 依赖 / 文件完整性检查，但无法验证 .bundle、.pak 等资源包与当前游戏版本是否兼容。',
+      recommendation:
+        '建议先启动一次游戏，确认能进主菜单并正常读取存档；若读取中闪退，用「崩溃诊断 → 50/50 二分法」快速定位。',
+    });
+  }
+
   const passCount = items.filter((i) => i.status === 'pass').length;
   const warnCount = items.filter((i) => i.status === 'warn').length;
   const failCount = items.filter((i) => i.status === 'fail').length;
   const total = Math.max(1, items.length);
   const rawScore = Math.round(((passCount + warnCount * 0.55) / total) * 100);
-  const score = Math.max(0, Math.min(100, failCount > 0 ? Math.min(rawScore, 78) : rawScore));
+  let score = Math.max(0, Math.min(100, failCount > 0 ? Math.min(rawScore, 78) : rawScore));
+  // 部署后发生过「未恢复的启动闪退」时，体检分数不应再显示满分：静态检查无法证明 Mod 兼容性
+  if (crashUnresolved) {
+    score = Math.min(score, 68);
+  }
 
   return {
     gameId: game.id,

@@ -35,7 +35,13 @@ export function resolveModFileTargetPath(mod: InstalledMod, stagedRelFile: strin
   }
 
   const override = cleanSubdir(mod.targetSubdirOverride);
-  return override ? `${override}/${inner}` : inner;
+  if (!override) return inner;
+  // 文件已经位于该目录下时不要重复嵌套（例如 Witcher 3 的 mods/xxx 再指定 "Mods" 会变成 Mods/mods/xxx）
+  const overridePrefix = `${override.toLowerCase()}/`;
+  if (inner.toLowerCase().startsWith(overridePrefix)) {
+    return inner;
+  }
+  return `${override}/${inner}`;
 }
 
 /**
