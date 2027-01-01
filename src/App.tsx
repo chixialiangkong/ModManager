@@ -4,6 +4,7 @@ import { Upload } from 'lucide-react';
 import type {
   AppSettings,
   AppStatePayload,
+  AppUpdateInfo,
   DownloadTask,
   FrameworkStatusItem,
   GameConfig,
@@ -52,6 +53,8 @@ export const App: React.FC = () => {
   const [activeGameId, setActiveGameId] = useState<string>('');
   const [activeTab, setActiveTab] = useState<NavTab>('installed');
   const [tasks, setTasks] = useState<DownloadTask[]>([]);
+  const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null);
+  const updateToastShownRef = useRef(false);
   const [downloadsOpen, setDownloadsOpen] = useState(false);
   const [gameModal, setGameModal] = useState<'add' | 'edit' | null>(null);
   const [scanModalOpen, setScanModalOpen] = useState(false);
@@ -120,6 +123,22 @@ export const App: React.FC = () => {
       });
     });
 
+    // 热更新：主进程自动检查到新版本时，右上角亮徽章 + 弹一次提示
+    const unsubUpdateAvailable = starApi.onAppUpdateAvailable((info) => {
+      setAppUpdate(info);
+      if (info.hasUpdate && !updateToastShownRef.current) {
+        updateToastShownRef.current = true;
+        toast.info(`发现新版本 v${info.latestVersion}`, {
+          description: '可在「系统与接口 → 版本与热更新」中下载并重新安装',
+          action: {
+            label: '查看更新',
+            onClick: () => setActiveTab('settings'),
+          },
+          duration: 12000,
+        });
+      }
+    });
+
     // Real end-to-end nxm:// automatic download & install!
     const unsubNxm = starApi.onNxmIncoming((ev) => {
       setDownloadsOpen(true);
@@ -183,6 +202,7 @@ export const App: React.FC = () => {
     return () => {
       unsubState();
       unsubDownload();
+      unsubUpdateAvailable();
       unsubNxm();
       unsubCrash();
       unsubInstallPrompt();
@@ -841,6 +861,8 @@ export const App: React.FC = () => {
         tasks={tasks}
         onToggleDownloads={() => setDownloadsOpen((v) => !v)}
         onOpenStaging={() => starApi.openPath(appState.settings.stagingRoot)}
+        updateAvailable={appUpdate}
+        onOpenUpdate={() => setActiveTab('settings')}
       />
 
       {/* Main Launcher Shell */}
@@ -989,6 +1011,7 @@ export const App: React.FC = () => {
             <SettingsView
               settings={appState.settings}
               logs={appState.logs}
+              appVersion={appState.appVersion}
               onUpdateSettings={handleUpdateSettings}
               onRegisterNxm={handleRegisterNxm}
               onOpenExternal={(url) => starApi.openExternal(url)}

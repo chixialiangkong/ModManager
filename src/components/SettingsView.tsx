@@ -27,10 +27,12 @@ import type {
 } from '@shared/types';
 import { starApi } from '@/lib/api';
 import { DropdownSelect } from '@/components/DropdownSelect';
+import { VersionUpdateCard } from '@/components/VersionUpdateCard';
 
 interface SettingsViewProps {
   settings: AppSettings;
   logs: ActivityLogEntry[];
+  appVersion?: string;
   onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   onRegisterNxm: (register: boolean) => Promise<void>;
   onOpenExternal: (url: string) => void;
@@ -39,6 +41,7 @@ interface SettingsViewProps {
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   logs,
+  appVersion = '1.0.0',
   onUpdateSettings,
   onRegisterNxm,
   onOpenExternal,
@@ -810,6 +813,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
           </div>
         </section>
+
+        {/* App version & hot update */}
+        <VersionUpdateCard
+          appVersion={appVersion}
+          settings={settings}
+          onUpdateSettings={onUpdateSettings}
+          onOpenExternal={onOpenExternal}
+        />
 
         {/* Nexus Mods & Protocol */}
         <section className="rounded-3xl bg-[#FAFAFB] border border-[#EAECEF] p-6 space-y-5">

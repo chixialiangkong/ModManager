@@ -252,6 +252,10 @@ export interface AppSettings {
   downloadThreads?: number;
   downloadCdnRaceEnabled?: boolean;
   autoDeleteDownloadedArchive?: boolean;
+  /** 启动时自动检查 Star_Modmanager 本体新版本（默认开启） */
+  autoCheckAppUpdate?: boolean;
+  /** 自定义更新仓库，格式 owner/repo；留空则使用内置发布仓库 */
+  appUpdateRepo?: string;
 }
 
 export interface DownloadMirror {
@@ -324,6 +328,46 @@ export interface DownloadTask {
   errorKind?: 'missing-nexus-key' | 'nexus-free-nxm' | 'network' | 'generic';
   fallbackUrl?: string;
   createdAt: string;
+}
+
+export interface AppUpdateAssetInfo {
+  name: string;
+  url: string;
+  size: number;
+}
+
+export interface AppUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  tagName: string;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string;
+  htmlUrl: string;
+  repo: string;
+  setupAsset?: AppUpdateAssetInfo;
+  portableAsset?: AppUpdateAssetInfo;
+  checkedAt: string;
+  error?: string;
+}
+
+export interface AppUpdateProgress {
+  phase: 'idle' | 'downloading' | 'verifying' | 'ready' | 'failed';
+  receivedBytes: number;
+  totalBytes: number;
+  percent: number;
+  speedBytesPerSec: number;
+  assetName?: string;
+  filePath?: string;
+  message?: string;
+}
+
+export interface AppUpdateInstallResult {
+  started: boolean;
+  mode: 'installer' | 'folder';
+  filePath: string;
+  message: string;
 }
 
 export interface ActivityLogEntry {

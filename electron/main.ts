@@ -2,6 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain, protocol, shell } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
 import { ModEngine } from './services/modEngine';
+import { AppUpdater } from './services/appUpdater';
 import { resolveOfficialPosterBytes } from './services/gameScanner';
 import { browseLocalFs } from './services/fsBrowser';
 import { CF_ACCELERATED_DOMAINS } from './services/cloudflareOptimizer';
@@ -60,6 +61,13 @@ protocol.registerSchemesAsPrivileged([
 
 let mainWindow: BrowserWindow | null = null;
 let engine: ModEngine;
+let updater: AppUpdater;
+
+function sendToRenderer(channel: string, payload: unknown): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
 
 function registerNxmProtocolClient(): boolean {
   try {
@@ -184,6 +192,18 @@ function registerIpcHandlers(): void {
   // State & Tasks
   ipcMain.handle('state:get', () => engine.getState());
   ipcMain.handle('tasks:get', () => engine.getTasks());
+
+  // App version & hot update
+  ipcMain.handle('app:version', () => app.getVersion());
+  ipcMain.handle('update:check', (_e, force?: boolean) => updater.check(Boolean(force)));
+  ipcMain.handle('update:download', (_e, kind?: 'setup' | 'portable') =>
+    updater.download(kind === 'portable' ? 'portable' : 'setup')
+  );
+  ipcMain.handle('update:install', (_e, kind?: 'setup' | 'portable') =>
+    updater.install(kind === 'portable' ? 'portable' : 'setup')
+  );
+  ipcMain.handle('update:cancel', () => updater.cancelDownload());
+  ipcMain.handle('update:progress', () => updater.getProgress());
 
   // Games
   ipcMain.handle('game:add', (_e, input) => engine.addGame(input));
@@ -461,6 +481,18 @@ if (!gotLock) {
           mainWindow.webContents.send('event:installPrompt', prompt);
         }
       },
+    }, app.getVersion());
+
+    updater = new AppUpdater({
+      userDataDir,
+      currentVersion: app.getVersion(),
+      getRepo: () => engine.getState().settings.appUpdateRepo,
+      hooks: {
+        onProgress: (progress) => sendToRenderer('event:updateProgress', progress),
+        onQuitRequested: () => {
+          app.quit();
+        },
+      },
     });
 
     registerIpcHandlers();
@@ -476,6 +508,21 @@ if (!gotLock) {
     }
 
     createWindow();
+
+    // 热更新：启动 8 秒后自动检查一次（设置里可关闭），之后每 6 小时复查
+    const runUpdateCheck = (): void => {
+      if (engine.getState().settings.autoCheckAppUpdate === false) return;
+      void updater
+        .check()
+        .then((info) => {
+          if (info.hasUpdate) sendToRenderer('event:updateAvailable', info);
+        })
+        .catch(() => {
+          // 静默失败，不打扰用户
+        });
+    };
+    setTimeout(runUpdateCheck, 8000);
+    setInterval(runUpdateCheck, 6 * 60 * 60 * 1000);
 
     const initialNxm = process.argv.find((a) => a.startsWith('nxm://'));
     if (initialNxm) {
