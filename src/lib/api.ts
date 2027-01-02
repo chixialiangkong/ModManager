@@ -88,6 +88,7 @@ const webFallbackAPI: StarAPI = {
   updateInstalledMod: (gameId, update) => rpc('updateInstalledMod', gameId, update),
   setModTargetSubdir: (gameId, modId, targetSubdir) =>
     rpc('setModTargetSubdir', gameId, modId, targetSubdir),
+  refreshModDescription: (gameId, modId) => rpc('refreshModDescription', gameId, modId),
   installFromNxmUrl: (rawUrl, preferredGameId) => rpc('installFromNxmUrl', rawUrl, preferredGameId),
   getNexusModFiles: (domain, modId) => rpc('getNexusModFiles', domain, modId),
 

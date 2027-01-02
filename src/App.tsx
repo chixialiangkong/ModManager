@@ -905,6 +905,11 @@ export const App: React.FC = () => {
               onUpdateMod={handleUpdateMod}
               onUpdateAllMods={handleUpdateAllMods}
               onSetModTargetSubdir={handleSetModTargetSubdir}
+              onRefreshDescription={async (modId) => {
+                const res = await starApi.refreshModDescription(activeGame.id, modId);
+                if (res.found) await refreshState();
+                return res;
+              }}
             />
           )}
 

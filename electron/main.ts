@@ -222,6 +222,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle('mod:setTargetSubdir', (_e, gameId, modId, targetSubdir) =>
     engine.setModTargetSubdir(gameId, modId, targetSubdir)
   );
+  ipcMain.handle('mod:refreshDescription', (_e, gameId, modId) =>
+    engine.refreshModDescription(gameId, modId)
+  );
 
   ipcMain.handle('mod:installLocal', (_e, gameId, sourcePath) =>
     engine.installLocalMod(gameId, sourcePath)

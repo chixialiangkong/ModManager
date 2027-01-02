@@ -34,6 +34,7 @@ import type {
   ProcessCrashAlert,
 } from '../../shared/types';
 import { ENGINE_PRESETS } from '../../shared/types';
+import { readModDescriptionFromDir } from './modDescription';
 import {
   cleanSubdir,
   compareVersions,
@@ -2585,6 +2586,14 @@ export class ModEngine {
       }
     }
 
+    // 没有 manifest 简介时，自动读取整合包自带的 说明.txt / 简介.txt / README.md
+    if (!manifest?.description?.trim()) {
+      const foundDescription = readModDescriptionFromDir(workDir);
+      if (foundDescription) {
+        manifest = { ...(manifest ?? {}), description: foundDescription.text };
+      }
+    }
+
     let iconDataUrl: string | undefined;
     const iconPath = path.join(workDir, 'icon.png');
     if (fs.existsSync(iconPath)) {
@@ -4403,11 +4412,22 @@ export class ModEngine {
     if (isScript) {
       child.unref();
     } else {
+      // 记录本次启动；45 秒后仍在运行则视为「启动稳定」，用于体检面板判断崩溃是否未解决
+      game.lastLaunchAt = new Date(launchedAt).toISOString();
+      const healthyTimer = setTimeout(() => {
+        if (this.runningGames.get(gameId)?.has(pid)) {
+          game.lastHealthyLaunchAt = new Date().toISOString();
+          this.emitState();
+        }
+      }, 45_000);
+      child.once('exit', () => clearTimeout(healthyTimer));
       // Real-time crash watchdog: detect rapid non-zero exit codes (e.g. 0xC0000005 / 0xC0000135 / 0xE0434352)
       child.on('exit', (code) => {
         const elapsed = Date.now() - launchedAt;
         if (typeof code === 'number' && code !== 0 && elapsed < 25_000) {
           const alert = decodeProcessExitCode(game.id, game.name, code, elapsed);
+          game.lastCrashAt = new Date().toISOString();
+          game.lastCrashCode = alert.hexCode;
           this.addLog('error', `检测到异常闪退：${alert.title}`, alert.explanation);
           this.emitState();
           this.hooks.onProcessCrash?.(alert);
@@ -4729,5 +4749,30 @@ export class ModEngine {
 
   getModStagingPath(gameId: string, modId: string): string {
     return path.join(this.getModStagingDir(gameId, modId), 'files');
+  }
+
+  /**
+   * 重新从 Mod 暂存目录读取说明书（说明.txt / 简介.txt / README.md …）。
+   * 用于旧版本导入、当时没记录简介的 Mod：打开详情面板时自动补一次。
+   */
+  refreshModDescription(
+    gameId: string,
+    modId: string
+  ): { found: boolean; description: string; sourceFile?: string } {
+    const game = this.getGameOrThrow(gameId);
+    const mod = (this.state.modsByGame[game.id] ?? []).find((m) => m.id === modId);
+    if (!mod) throw new Error('未找到该 Mod，可能已被卸载。');
+    const stagedFilesDir = this.getModStagingPath(gameId, modId);
+    const hit = fs.existsSync(stagedFilesDir)
+      ? readModDescriptionFromDir(stagedFilesDir, { maxDepth: 4 })
+      : null;
+    if (!hit) return { found: false, description: mod.description };
+    if (hit.text !== mod.description) {
+      mod.description = hit.text;
+      mod.updatedAt = new Date().toISOString();
+      this.addLog('info', `已读取 Mod 说明：${mod.name}`, hit.file);
+      this.emitState();
+    }
+    return { found: true, description: mod.description, sourceFile: hit.file };
   }
 }

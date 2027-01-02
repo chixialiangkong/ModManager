@@ -113,6 +113,10 @@ export interface StarAPI {
     modId: string,
     targetSubdir: string | null
   ) => Promise<InstalledMod>;
+  refreshModDescription: (
+    gameId: string,
+    modId: string
+  ) => Promise<{ found: boolean; description: string; sourceFile?: string }>;
 
   // Local & Online Mod operations
   installLocalMod: (gameId: string, sourcePath: string) => Promise<InstalledMod | null>;
@@ -276,6 +280,8 @@ const api: StarAPI = {
   updateInstalledMod: (gameId, update) => ipcRenderer.invoke('mod:updateOne', gameId, update),
   setModTargetSubdir: (gameId, modId, targetSubdir) =>
     ipcRenderer.invoke('mod:setTargetSubdir', gameId, modId, targetSubdir),
+  refreshModDescription: (gameId, modId) =>
+    ipcRenderer.invoke('mod:refreshDescription', gameId, modId),
 
   installLocalMod: (gameId, sourcePath) => ipcRenderer.invoke('mod:installLocal', gameId, sourcePath),
   installOnlineMod: (gameId, item, options) =>
